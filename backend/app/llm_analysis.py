@@ -242,6 +242,76 @@ def _stream_delta_text(delta, choice=None):
     return text if isinstance(text, str) and text else None
 
 
+def _reasoning_text_value(value):
+    """Sağlayıcıların farklı akıl yürütme alan biçimlerini tek metne indirger."""
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                piece = (item.get("text") or item.get("summary") or
+                         item.get("content") or item.get("thinking"))
+                if isinstance(piece, str) and piece:
+                    parts.append(piece)
+        return "".join(parts) or None
+    if isinstance(value, dict):
+        piece = (value.get("text") or value.get("summary") or
+                 value.get("content") or value.get("thinking"))
+        return piece if isinstance(piece, str) and piece else None
+    return None
+
+
+def _content_reasoning_text(content):
+    """İçerik bloğu listesindeki thinking/reasoning bloklarını metne çevirir."""
+    if not isinstance(content, list):
+        return None
+    parts = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        kind = str(block.get("type") or "").lower()
+        if kind in {"thinking", "reasoning", "redacted_thinking"} or block.get("thinking"):
+            piece = _reasoning_text_value(block.get("thinking") or block.get("reasoning") or block.get("text"))
+            if piece:
+                parts.append(piece)
+    return "".join(parts) or None
+
+
+def _stream_reasoning_text(delta, choice=None):
+    """Akış delta'sındaki ilk boş olmayan akıl yürütme parçasını döndürür.
+
+    OpenAI uyumlu sağlayıcılar bunu `reasoning_content`, `reasoning` (OpenRouter),
+    `thinking` veya `reasoning_details` adlarıyla gönderebilir. Yalnızca
+    `reasoning_content` bakıldığında diğer sağlayıcılar ilk jeton gelmemiş gibi
+    görünüp 45 sn'de zaman aşımına düşüyordu.
+    """
+    sources = [delta if isinstance(delta, dict) else {}, choice if isinstance(choice, dict) else {}]
+    for source in sources:
+        for key in ("reasoning_content", "reasoning", "thinking", "reasoning_details"):
+            text = _reasoning_text_value(source.get(key))
+            if text:
+                return text
+        text = _content_reasoning_text(source.get("content"))
+        if text:
+            return text
+    return None
+
+
+def _message_reasoning_text(message):
+    """Tam (non-stream) yanıttaki akıl yürütme metni; sağlayıcı alan adları toleranslı."""
+    if not isinstance(message, dict):
+        return ""
+    for key in ("reasoning_content", "reasoning", "thinking", "reasoning_details"):
+        text = _reasoning_text_value(message.get(key))
+        if text and text.strip():
+            return text.strip()
+    text = _content_reasoning_text(message.get("content"))
+    return text.strip() if text else ""
+
+
 def _join_text_parts(parts):
     """Join content blocks without losing spaces between segmented provider chunks."""
     out = []
@@ -473,7 +543,9 @@ TOOL_LOOP_TOTAL_TIMEOUT = max(30, int(os.getenv("LLM_TOOL_TOTAL_TIMEOUT", "300")
 STREAM_TOTAL_TIMEOUT = max(30, int(os.getenv("LLM_STREAM_TOTAL_TIMEOUT", "600")))
 STREAM_OPEN_TIMEOUT = max(5, int(os.getenv("LLM_STREAM_OPEN_TIMEOUT", "120")))
 # Hiç jeton (içerik ya da akıl yürütme) gelmeden beklenen azami süre; aşılırsa yedek modele geçilir.
-FIRST_TOKEN_TIMEOUT = max(5, int(os.getenv("LLM_FIRST_TOKEN_TIMEOUT", "45")))
+# Düşünen modeller ilk parçayı 45 sn'den sonra gönderebiliyor; 90 sn + akıştaki farklı
+# reasoning alanlarının tanınması gereksiz "ilk jeton zaman aşımı" hatalarını önler.
+FIRST_TOKEN_TIMEOUT = max(5, int(os.getenv("LLM_FIRST_TOKEN_TIMEOUT", "90")))
 
 
 def _clamp_max_tokens(value, default=None, cap=None):
@@ -839,10 +911,10 @@ async def chat(snapshot, messages, tools=None, tool_executor=None, active_skills
                 break
             if content_attempt == 1:
                 logger.warning("sağlayıcı asistan içeriği boş döndürdü (round=%s, reasoning=%s) — içerik düzeyinde 1 yeniden deneme",
-                               tool_round, "var" if str((final_message or {}).get("reasoning_content") or "").strip() else "yok")
+                               tool_round, "var" if _message_reasoning_text(final_message) else "yok")
                 result = await call_with_retry()
         if not text:
-            reasoning_text = str((choices[0].get("message") or {}).get("reasoning_content") or "").strip() if choices else ""
+            reasoning_text = _message_reasoning_text(choices[0].get("message") if choices else None)
             if reasoning_text and not _looks_english(reasoning_text):
                 text = reasoning_text
                 logger.warning("son çare: reasoning akışı yanıt olarak iletildi (%d karakter)", len(reasoning_text))
@@ -1076,7 +1148,9 @@ async def _stream_chat_once(snapshot, messages, tools=None, tool_executor=None, 
             if not emitted and not reasoning_parts and time.monotonic() > first_deadline:
                 _close_stream_response()
                 reader.cancel()
-                raise RuntimeError(f"LLM ilk jeton zaman aşımı ({FIRST_TOKEN_TIMEOUT} sn)")
+                raise RuntimeError(
+                    f"LLM ilk jeton zaman aşımı ({FIRST_TOKEN_TIMEOUT} sn): sağlayıcı yanıt akışını "
+                    "başlatmadı; tekrar deneyin veya yedek model seçin")
             if time.monotonic() > stream_deadline:
                 # LLM-01: hiç bitmeyen akış bağlantıyı ve okuma thread'ini
                 # sonsuza kadar tutmasın.
@@ -1112,8 +1186,9 @@ async def _stream_chat_once(snapshot, messages, tools=None, tool_executor=None, 
                 continue
             data = item.get("data", item) if isinstance(item, dict) else item
             choices = data.get("choices", []) if isinstance(data, dict) else []
-            delta = choices[0].get("delta", {}) if choices else {}
-            if choices and choices[0].get("finish_reason") == "length":
+            choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+            delta = choice.get("delta", {}) if isinstance(choice, dict) else {}
+            if choice.get("finish_reason") == "length":
                 truncated = True
             # BOŞ YANIT DÜZELTMESİ (2026-09-18, kullanıcı raporu: "chat
             # sayfasında LLM yanıtları boş geliyor"): ZORUNLU kural ("monolog
@@ -1122,10 +1197,10 @@ async def _stream_chat_once(snapshot, messages, tools=None, tool_executor=None, 
             # akış emitted=False ile done dönüyordu → istemci HATA GÖRMEDEN
             # bomboş bırakıyordu. Deltas toplanır; content gelmezse son çare
             # olarak kullanılır (aşağıda).
-            reasoning_delta = delta.get("reasoning_content") if isinstance(delta, dict) else None
+            reasoning_delta = _stream_reasoning_text(delta, choice)
             if reasoning_delta:
                 reasoning_parts.append(str(reasoning_delta))
-            text = _stream_delta_text(delta, choices[0] if choices else None)
+            text = _stream_delta_text(delta, choice or None)
             if text:
                 emitted = True
                 answer_parts.append(text)
