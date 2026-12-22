@@ -214,13 +214,15 @@ async def positions_supervisor_status():
 @router.post("/positions/supervisor-toggle")
 async def positions_supervisor_toggle(payload: SupervisorToggleRequest):
     from app.routers import forex as fx
+    changes = {}
     if payload.mode is not None:
-        fx._AUTO_SETTINGS.position_supervisor_mode = payload.mode
+        changes["position_supervisor_mode"] = payload.mode
     if payload.llm_enabled is not None:
-        fx._AUTO_SETTINGS.position_supervisor_llm_enabled = bool(payload.llm_enabled)
+        changes["position_supervisor_llm_enabled"] = bool(payload.llm_enabled)
     if payload.cooldown_min is not None:
-        fx._AUTO_SETTINGS.position_supervisor_llm_cooldown_min = int(payload.cooldown_min)
-    fx.persist_settings(fx._AUTO_SETTINGS)
+        changes["position_supervisor_llm_cooldown_min"] = int(payload.cooldown_min)
+    if changes:
+        await fx.update_forex_auto_paper_settings(changes)
     return position_supervisor.get_supervisor_status(fx._AUTO_SETTINGS)
 
 

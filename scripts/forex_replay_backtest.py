@@ -20,6 +20,7 @@ import argparse
 import concurrent.futures
 import datetime
 import json
+import math
 import os
 import sys
 import time
@@ -80,7 +81,6 @@ SPREAD_PROFILE_TZ_HOURS = 0
 #: Bar damgası düzeltmesi (saat). MT5 barları BROKER saatinde (ICMarkets UTC+2);
 #: replay bunları UTC sanıyordu → saat kapıları 2 saat kayık (2026-11-12 bulgusu).
 #: 0 = eski davranış (karşılaştırma için); 2 = gerçek UTC.
-BAR_TZ_OFFSET_H = 0
 # Replay-local sembol tanımları: canlı FOREX_SYMBOLS'ta olmayan test adayları (JPY kross'ları)
 REPLAY_SYMBOL_DEFS = {
     "GBPJPY": {"pip_size": 0.01, "digits": 3, "category": "cross"},
@@ -116,9 +116,7 @@ REPLAY_EXTRA_YF = {sym: f"{sym}=X" for sym in REPLAY_SYMBOL_DEFS}
 DEFAULT_SYMBOLS = set(forex.YAHOO_SYMBOL_MAP) | set(REPLAY_EXTRA_YF)
 ALL_SYMBOL_CODES = {s["symbol"] for s in forex.FOREX_SYMBOLS}
 
-# pip_val override'ı: spec fonksiyonu JPY'siz krosçarlar için sabit 10.0 kullanır; gerçek
-# değer = 10 × quote-para-biriminin USD değeri (EURGBP: 10×GBPUSD, JPY kross: 1000/USDJPY).
-# main() veriyi yükledikten sonra pencere ortalamalarıyla doldurulur ve spec sarılır.
+# Kept for standalone replay wrappers that previously installed a static override.
 REPLAY_PIP_VAL_OVERRIDE: Dict[str, float] = {}
 # Gölge defter tutulan kapılar (yeni özellikler)
 SHADOW_GATES = ("DXY", "SAAT", "KORELASYON", "ADX", "SUPERTREND", "EV",
@@ -1924,38 +1922,39 @@ def fetch_all(days: int) -> Dict[str, List[Tuple]]:
 
 
 def _compute_pip_val_overrides(data: Dict[str, List[Tuple]]) -> Dict[str, float]:
-    """Krosçarlar için pencere-ortalaması pip_val: 1 lot = 100.000 birim; pip değeri
-    quote para birimindedir → USD'ye çevirmek için quote'un USD kuru kullanılır.
-    JPY kross: 1000/USDJPY; diğer kross: 10×(QUOTEUSD ortalaması)."""
-    out: Dict[str, float] = {}
+    """Compatibility for older wrappers. Replay engines now value each entry."""
+    return {}
 
-    def _avg(sym: str) -> Optional[float]:
-        bars = data.get(sym)
-        if not bars:
-            return None
-        closes = [b[4] for b in bars]
-        return sum(closes) / len(closes)
 
-    for sym, defn in REPLAY_SYMBOL_DEFS.items():
-        if sym not in data:
-            continue
-        quote = sym[3:6]
-        try:
-            if quote == "JPY":
-                usdjpy = _avg("USDJPY")
-                if usdjpy:
-                    out[sym] = round(1000.0 / usdjpy, 3)
-            elif quote != "USD":
-                q = _avg(f"{quote}USD")
-                if q is None:
-                    inv = _avg(f"USD{quote}")
-                    if inv and inv > 0:
-                        q = 1.0 / inv
-                if q:
-                    out[sym] = round(10.0 * q, 3)
-        except Exception:
-            continue
-    return out
+def _entry_pip_value(data, symbol, bar_ts, pip_size, default):
+    """Convert a standard lot using the latest FX close known at bar open."""
+    quote = symbol[3:]
+    if symbol[:3] not in {"USD", "JPY", "CHF", "CAD", "EUR", "GBP", "AUD", "NZD"} or quote not in {
+        "USD", "JPY", "CHF", "CAD", "EUR", "GBP", "AUD", "NZD",
+    } or quote == "USD":
+        return default
+    interval_seconds = int(FETCH_INTERVAL[:-1]) * {"m": 60, "h": 3600, "d": 86400}[FETCH_INTERVAL[-1]]
+    latest = None
+    for ref, inverse in ((f"{quote}USD", False), (f"USD{quote}", True)):
+        bars = data.get(ref, [])
+        idx = _bar_index_at_or_before(bars, bar_ts - interval_seconds)
+        while idx is not None and idx >= 0:
+            ts, _, _, _, close = bars[idx][:5]
+            if math.isfinite(close) and close > 0:
+                if latest is None or ts > latest[0]:
+                    latest = (ts, 1 / close if inverse else close)
+                break
+            idx -= 1
+    return 100_000 * pip_size * latest[1] if latest else None
+
+
+def _utc_bar_source(bars, source, offset_hours, option):
+    if offset_hours is None:
+        raise SystemExit(f"[VERI] {source}: kaynak saat farkını {option} ile belirtin (UTC için 0).")
+    if not math.isfinite(offset_hours) or abs(offset_hours) >= 24:
+        raise SystemExit(f"[VERI] {source}: geçersiz saat farkı: {offset_hours}")
+    shift = offset_hours * 3600
+    return [(float(bar[0]) - shift, *bar[1:]) for bar in bars]
 
 
 # ---------------------------------------------------------------------------
@@ -2544,9 +2543,12 @@ def manage_dca_groups(book: Book, by_ts: Dict[str, Dict[float, Tuple]], ts: floa
             continue
         entry = round(c + lead.fill_adjust, lead.digits) if direction == "BUY" else round(c - lead.fill_adjust, lead.digits)
         sl = lead.sl_price  # ortak SL: fiyat lead'in SL'ine değince tüm grup aynı barda birlikte kapanır
+        pip_val = _entry_pip_value(data, sym, ts, lead.pip_size, lead.pip_val)
+        if pip_val is None:
+            continue
         book.positions.append(SimPos(
             symbol=sym, direction=direction, lots=lots, entry_price=entry, sl_price=sl,
-            tp_price=0.0, pip_size=lead.pip_size, pip_val=lead.pip_val, digits=lead.digits,
+            tp_price=0.0, pip_size=lead.pip_size, pip_val=pip_val, digits=lead.digits,
             opened_bar=idx, fill_adjust=lead.fill_adjust, entry_atr_pips=lead.entry_atr_pips,
             layer=layers_open + 1, dca_group=True,
         ))
@@ -3087,7 +3089,7 @@ def run_rsi2_engine(data: Dict[str, List[Tuple]], entry_start_ts: Optional[float
         item = next((i for i in forex.FOREX_SYMBOLS if i["symbol"] == sym), None)
         pip_size = item["pip_size"] if item else 1.0
         spec = forex.get_symbol_trading_specs(sym)
-        pip_val, digits = spec["pip_val"], spec["digits"]
+        digits = spec["digits"]
         half_spread = CATEGORY_SPREAD_PIPS.get("index", 3.0) * pip_size / 2.0
         pos = None
         cooldown_until = -1
@@ -3116,7 +3118,7 @@ def run_rsi2_engine(data: Dict[str, List[Tuple]], entry_start_ts: Optional[float
                         exit_reason, exit_price = "GUNSONU", round(c + half_spread, digits)
                 if exit_reason:
                     _mini_close(book, sym, d, pos["lots"], pos["entry"], exit_price, exit_reason,
-                                pip_size, pip_val, digits, ts)
+                                pip_size, pos["pip_val"], digits, ts)
                     pos = None
                     cooldown_until = i + 5
                 continue
@@ -3130,10 +3132,13 @@ def run_rsi2_engine(data: Dict[str, List[Tuple]], entry_start_ts: Optional[float
             entry = round(c + half_spread, digits) if d == "BUY" else round(c - half_spread, digits)
             sl_dist = RSI2_SL_ATR * atr[i]
             sl = round(entry - sl_dist, digits) if d == "BUY" else round(entry + sl_dist, digits)
+            pip_val = _entry_pip_value(data, sym, ts, pip_size, spec["pip_val"])
+            if pip_val is None:
+                continue
             lots = size_lots(sym, sl_dist / pip_size, pip_val)
             if lots <= 0:
                 continue
-            pos = {"dir": d, "entry": entry, "sl": sl, "lots": lots}
+            pos = {"dir": d, "entry": entry, "sl": sl, "lots": lots, "pip_val": pip_val}
     return _mini_stats(book)
 
 
@@ -3150,7 +3155,7 @@ def run_fade_engine(data: Dict[str, List[Tuple]], entry_start_ts: Optional[float
         item = next((i for i in forex.FOREX_SYMBOLS if i["symbol"] == sym), None)
         pip_size = item["pip_size"] if item else 1.0
         spec = forex.get_symbol_trading_specs(sym)
-        pip_val, digits = spec["pip_val"], spec["digits"]
+        digits = spec["digits"]
         half_spread = CATEGORY_SPREAD_PIPS.get("index", 3.0) * pip_size / 2.0
         pos = None
         cooldown_until = -1
@@ -3188,7 +3193,7 @@ def run_fade_engine(data: Dict[str, List[Tuple]], entry_start_ts: Optional[float
                         exit_reason, exit_price = "GUNSONU", round(c - half_spread, digits)
                 if exit_reason:
                     _mini_close(book, sym, d, pos["lots"], pos["entry"], exit_price, exit_reason,
-                                pip_size, pip_val, digits, ts)
+                                pip_size, pos["pip_val"], digits, ts)
                     pos = None
                     cooldown_until = i + 5
                 continue
@@ -3207,10 +3212,13 @@ def run_fade_engine(data: Dict[str, List[Tuple]], entry_start_ts: Optional[float
             sl_dist = FADE_SL_ATR * atr[i]
             sl = round(entry - sl_dist, digits) if d == "BUY" else round(entry + sl_dist, digits)
             tp = round(anchor, digits)
+            pip_val = _entry_pip_value(data, sym, ts, pip_size, spec["pip_val"])
+            if pip_val is None:
+                continue
             lots = size_lots(sym, sl_dist / pip_size, pip_val)
             if lots <= 0:
                 continue
-            pos = {"dir": d, "entry": entry, "sl": sl, "tp": tp, "lots": lots}
+            pos = {"dir": d, "entry": entry, "sl": sl, "tp": tp, "lots": lots, "pip_val": pip_val}
     return _mini_stats(book)
 
 
@@ -3292,10 +3300,6 @@ def run_replay(data: Dict[str, List[Tuple]], days: int, entry_start_ts: Optional
     btc_vwap_by_ts: Dict[float, float] = {}
     if TUN_BTC_VWAP and "BTCUSD" in data:
         vols = _load_btc_volume_map()
-        if BAR_TZ_OFFSET_H:
-            # Harita DB/API damgalarıyla (broker saati) anahtarlı; bar çizgisi kaydıysa
-            # anahtarlar da kaymalı — yoksa VWAP kapısı sessizce 0 hacim görür.
-            vols = {float(_t) - BAR_TZ_OFFSET_H * 3600.0: _v for _t, _v in vols.items()}
         cum_qv = cum_v = 0.0
         cur_day: Optional[int] = None
         for b in data["BTCUSD"]:
@@ -3616,7 +3620,10 @@ def run_replay(data: Dict[str, List[Tuple]], days: int, entry_start_ts: Optional
                     if cursors[sym_p] > p["ci_signal"] and p["ci_signal"] < len(data[sym_p]):
                         c_close = float(data[sym_p][p["ci_signal"]][4])
                         if (c_close > cd["price"]) if cd["action"] == "BUY" else (c_close < cd["price"]):
-                            cd2 = dict(cd, price=c_close, gate="TEYIT")
+                            pip_val = _entry_pip_value(data, sym_p, ts, cd["pip_size"], cd["pip_val"])
+                            if pip_val is None:
+                                continue
+                            cd2 = dict(cd, price=c_close, gate="TEYIT", pip_val=pip_val)
                             book_p = books[vname_p]
                             same_dir_p = [pp for pp in book_p.positions
                                           if pp.symbol == sym_p and pp.direction == cd2["action"]]
@@ -3727,6 +3734,9 @@ def run_replay(data: Dict[str, List[Tuple]], days: int, entry_start_ts: Optional
                     book = books[vname]
                     atr_pips = tech["atr"] / pip_size if pip_size > 0 else 15.0
                     spec = forex.get_symbol_trading_specs(sym, atr_pips=atr_pips)
+                    pip_val = _entry_pip_value(data, sym, ts, pip_size, spec["pip_val"])
+                    if pip_val is None:
+                        return
                     adx_halflot = False
                     score_half_flag = False
                     if replace_symbol:
@@ -3736,7 +3746,7 @@ def run_replay(data: Dict[str, List[Tuple]], days: int, entry_start_ts: Optional
                     def cand(gate_note=None):
                         return {
                             "symbol": sym, "action": action, "score": score, "price": close_now,
-                            "atr_pips": atr_pips, "pip_size": pip_size, "pip_val": spec["pip_val"],
+                            "atr_pips": atr_pips, "pip_size": pip_size, "pip_val": pip_val,
                             "digits": spec["digits"], "spread_pips": spread_pips, "gate": gate_note,
                             "exits": mode_exits, "adx_halflot": adx_halflot, "score_halflot": score_half_flag,
                             "entry_source": entry_source,
@@ -4362,10 +4372,10 @@ def main():
     parser.add_argument("--add-symbols", default="", help="Virgüllü ek aday semboller (örn: XAGUSD,USOIL,GBPJPY) — izin listesine EKLENİR (test-only)")
     parser.add_argument("--exclude-symbols", default="", help="Virgüllü hariç tutulacak semboller (örn: XAUUSD,BTCUSD) — izole FX defteri için")
     parser.add_argument("--spread-profile", default="", help="JSON spread profili: sembol başına gerçek spread (pip); örn outputs/fx_spread_reality.json")
-    parser.add_argument("--bar-tz-offset", type=float, default=0.0,
-                        help="Bar damgası düzeltmesi (saat). MT5 barları broker saatinde "
-                             "(ICMarkets +2) → 2 verilince saat kapıları GERÇEK UTC'de "
-                             "değerlendirilir. 0 = eski davranış (A/B karşılaştırması)")
+    parser.add_argument("--bar-tz-offset", type=float,
+                        help="DB kaynak saatinin UTC farkı. Örnek: broker UTC+2 için 2, UTC için 0.")
+    parser.add_argument("--cache-tz-offset", type=float,
+                        help="Saat dilimi kaydı olmayan eski JSON önbelleğinin UTC farkı.")
     parser.add_argument("--donchian-max-per-day", type=int, default=2,
                         help="donchian_adx: yön başına günde azami giriş (canlı varsayılan 2; 0 = sınırsız). "
                              "Frekans-kâr A/B'si için.")
@@ -4940,19 +4950,26 @@ def main():
     # barını çöpe atıp ağdan Yahoo indirmeye düşürüyordu. Artık DB verisi KORUNUR, yalnız
     # eksikler önbellek/Yahoo ile tamamlanır ve hangi sembolün nereden geldiği yazılır.
     data = None
+    source_timezones: Dict[str, Dict[str, Any]] = {}
+
+    def normalize_source(series, source, offset, option):
+        if series:
+            source_timezones[source] = {"utc_offset_hours": offset, "normalized_timezone": "UTC"}
+        return {sym: _utc_bar_source(bars, source, offset, option) for sym, bars in series.items()}
+
     _missing: List[str] = []
     _want: set = set()
     if args.source in ("db", "auto"):
         _want = {s.strip().upper() for s in args.symbols.split(",") if s.strip()}
         if not _want:
             _want = set(ALL_SYMBOL_CODES) if args.all_symbols else set(DEFAULT_SYMBOLS)
-        # Kros pip_val override'ı quote-USD kurlarına bakar (_compute_pip_val_overrides);
+        # Pip değeri için gereken quote/USD kurları da yüklenir;
         # tek sembollü DB koşusunda bunlar da yüklenir ama işlem filtresine girmez.
         _ref = {"USDJPY", "USDCAD", "USDCHF", "NZDUSD", "AUDUSD", "EURUSD", "GBPUSD"}
         _db = fetch_candles_from_db(args.interval, (_want | _ref) if _want else None)
         _missing = sorted(s for s in _want if s not in _db) if _want else []
         if data is None and _db:
-            data = _db
+            data = normalize_source(_db, "historical_candles", args.bar_tz_offset, "--bar-tz-offset")
         if args.source == "db":
             if not data:
                 raise SystemExit("[VERI] --source db istendi ama historical_candles boş. "
@@ -4962,24 +4979,34 @@ def main():
         if _missing:
             print(f"[VERI] DB'de eksik sembol: {_missing} — yalnız bunlar önbellek/Yahoo ile tamamlanacak")
 
+    _db_data_available = data is not None
     if _missing or data is None:
         _fill: Dict[str, List[Tuple]] = {}
         if os.path.exists(cache_path):
             print(f"[VERI] Önbellekten yükleniyor: {cache_path}")
             with open(cache_path, encoding="utf-8") as f:
                 raw = json.load(f)
-            _fill = {sym: [tuple(b) for b in bars] for sym, bars in raw.items()}
+            if "candles" in raw and "source_timezone" in raw:
+                cache_offset = raw["source_timezone"]["utc_offset_hours"]
+                raw = raw["candles"]
+            else:
+                cache_offset = args.cache_tz_offset
+                if cache_offset is None and not _db_data_available:
+                    cache_offset = args.bar_tz_offset  # Legacy single-source CLI usage.
+            _fill = normalize_source(raw, "cache", cache_offset, "--cache-tz-offset")
         _need = [s for s in _missing if s not in _fill] if _missing else []
         if (data is None and not _fill) or _need:
             print(f"[VERI] Yahoo Finance'ten {args.days} gün 5M mum çekiliyor...")
             _yf = fetch_all(args.days)
-            _fill.update(_yf)
+            for sym, bars in normalize_source(_yf, "yahoo", 0.0, "--cache-tz-offset").items():
+                _fill.setdefault(sym, bars)
         if data is None:
             data = _fill
-            if not args.cache:  # önbelleği tazeliyoruz (eski davranış)
+            if not args.cache and not os.path.exists(cache_path):
                 os.makedirs(os.path.dirname(cache_path), exist_ok=True)
                 with open(cache_path, "w", encoding="utf-8") as f:
-                    json.dump({sym: [list(b) for b in bars] for sym, bars in data.items()}, f)
+                    json.dump({"source_timezone": {"utc_offset_hours": 0.0},
+                               "candles": data}, f)
                 print(f"[VERI] Önbelleğe yazıldı: {cache_path} ({len(data)} sembol)")
         else:
             _used = 0
@@ -4991,50 +5018,9 @@ def main():
                 print(f"[VERI] Karma kaynak: DB + {_used} sembol önbellek/Yahoo "
                       f"(toplam {len(data)} sembol)")
 
-    # BAR SAAT DİLİMİ DÜZELTMESİ (2026-11-12): MT5/`historical_candles` damgaları
-    # broker saatinde (ICMarkets UTC+2). Kanıt: haftanın ilk 5m barı "Pazartesi 00:00"
-    # etiketli — FX Pazar 22:00 UTC'de açılır. Düzeltilmezse `hour` 2 saat kayık olur ve
-    # saat kapılı stratejiler (tokyo_drift 01:00, majorHours, reopen_fade) yanlış saatte
-    # ölçülür. Kaydırma TEK NOKTADA yapılır: kapılar, kollar, gün sınırı aynı çizgiyi görsün.
-    global BAR_TZ_OFFSET_H  # SPREAD_PROFILE_TZ_HOURS yukarıda (profil yükleyicide) global ilan edildi
-    BAR_TZ_OFFSET_H = float(args.bar_tz_offset or 0.0)
-    if BAR_TZ_OFFSET_H:
-        _shift = BAR_TZ_OFFSET_H * 3600.0
-        _shifted = 0
-        for _s in list(data.keys()):
-            _bars = data[_s]
-            if not _bars:
-                continue
-            data[_s] = [(float(b[0]) - _shift,) + tuple(b[1:]) for b in _bars]
-            _shifted += 1
-        # Bar damgası artık GERÇEK UTC → spread profilinde ek kaydırma YAPILMAZ
-        # (yoksa rollover iki kez kayar ve maliyet yanlış saate düşer).
-        SPREAD_PROFILE_TZ_HOURS = 0
-        print(f"[KONFIG] Bar damgası {BAR_TZ_OFFSET_H:+g} saat kaydırıldı → gerçek UTC "
-              f"({_shifted} sembol); saat kapıları artık UTC'de")
-    else:
-        print("[UYARI] Bar damgası UTC varsayıldı. MT5/`historical_candles` verisi BROKER "
-              "saatiyle (ICMarkets +2) damgalı → saat kapıları (majorHours, tokyo 01:00, "
-              "reopen_fade 00:00) 2 saat kayık değerlendirilir. Ölçüm: 2026-11-12 tarihli "
-              "A/B'de +2 kaydırma net sonucu %10 DEĞİŞTİRDİ (PF 1,24 → 1,20). "
-              "Gerçek UTC için `--bar-tz-offset 2`.")
-
-    # Krosçar pip_val override'ı: pencere ortalaması quote-kurlarıyla spec sarılır
-    global REPLAY_PIP_VAL_OVERRIDE
-    REPLAY_PIP_VAL_OVERRIDE = _compute_pip_val_overrides(data)
-    if REPLAY_PIP_VAL_OVERRIDE:
-        _orig_specs_fn = forex.get_symbol_trading_specs
-
-        def _specs_with_override(sym, **kw):
-            s = dict(_orig_specs_fn(sym, **kw))
-            ov = REPLAY_PIP_VAL_OVERRIDE.get(str(sym).upper())
-            if ov:
-                s["pip_val"] = ov
-            return s
-
-        forex.get_symbol_trading_specs = _specs_with_override
-        ov_str = ", ".join(f"{k}={v}" for k, v in sorted(REPLAY_PIP_VAL_OVERRIDE.items())[:8])
-        print(f"[KONFIG] Kros pip_val override ({len(REPLAY_PIP_VAL_OVERRIDE)} sembol): {ov_str}{' ...' if len(REPLAY_PIP_VAL_OVERRIDE) > 8 else ''}")
+    # Tüm kaynaklar kendi saat farkıyla normalize edildi; profil anahtarları UTC.
+    SPREAD_PROFILE_TZ_HOURS = 0
+    print(f"[VERI] Kaynak saat dilimleri: {source_timezones}")
 
     entry_start_ts = None
     entry_end_ts = None
@@ -5067,6 +5053,7 @@ def main():
                             symbol_filter=sym_filter, add_symbols=add_syms, exclude_symbols=excl_syms,
                             all_symbols=getattr(args, "all_symbols", False))
     report["config"] = cfg_str
+    report["source_timezones"] = source_timezones
     print(f"\n[REPLAY BİTTİ] {time.time() - t0:.1f} sn")
 
     print("\n" + "=" * 76)

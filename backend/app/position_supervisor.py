@@ -1532,7 +1532,7 @@ async def supervisor_loop() -> None:
                     if cfg["mode"] == "act" and f["action"] in ("breakeven", "close"):
                         cmd = build_command(p, f["action"])
                         if cmd and st.get("connected") and st.get("auto_trade", True):
-                            st["pending_commands"].append(cmd)
+                            fx._enqueue_mt5(cmd)
                             taken = f"komut:{cmd['action']}"
                             _record_recent_action({
                                 "ts": now,

@@ -214,7 +214,7 @@ def _execute_close(job: Dict[str, Any], now: float) -> tuple:
     for p in chosen:
         if ("CLOSE_ORDER", p["ticket"]) in pending:
             continue
-        st["pending_commands"].append({"id": f"CMD-SCHED-{p['ticket']}", "action": "CLOSE_ORDER", "ticket": p["ticket"]})
+        fx._enqueue_mt5({"id": f"CMD-SCHED-{p['ticket']}", "action": "CLOSE_ORDER", "ticket": p["ticket"]})
         queued.append(f"{p.get('symbol')} #{p['ticket']}")
     fx._log_auto_decision("EXIT", f"🕒 [Zamanlanmış kapatma #{job['id']}]: {len(queued)} pozisyon için kapatma emri kuyruğa alındı")
     fx._invalidate_status_cache()

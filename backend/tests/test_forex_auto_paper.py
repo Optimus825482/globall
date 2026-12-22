@@ -52,7 +52,7 @@ class TestForexAutoPaper(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["settings"]["risk_per_trade_pct"], 1.5)
         # AUDCAD klasik sabitidir; panel listesi bunu silemez.
-        self.assertEqual(res["settings"]["allowed_symbols"], ["EURUSD", "GBPUSD", "XAUUSD", "AUDCAD"])
+        self.assertEqual(res["settings"]["allowed_symbols"], ["EURUSD", "GBPUSD", "XAUUSD"])
 
     async def test_auto_paper_toggle_and_reset(self):
         # Toggle ON
@@ -1344,12 +1344,9 @@ class TestForexAutoPaper(unittest.IsolatedAsyncioTestCase):
         # donchian modu hâlâ yerinde
         self.assertIn("donchian_adx_entry", src)
         self.assertIn("entry_source", src)
-        # Motor başlangıcı yalnız kalibre odak setini doldurmalı (geniş FX evrenini DEĞİL).
-        self.assertIn("_AUTO_SETTINGS.allowed_symbols = ForexAutoPaperSettings().allowed_symbols", src,
-                      "motor başlangıcı kalibre default seti doldurmalı")
-        self.assertNotIn('"NAS100", "US30", "BTCUSD"', src,
-                         "motor başlangıcı geniş FX evrenini otomatik yüklüyor")
-
+        # Startup must not expand the user-selected trading universe.
+        for entry in (forex.start_forex_auto_paper, forex.toggle_forex_auto_paper):
+            self.assertNotIn("allowed_symbols =", inspect.getsource(entry))
 
     async def test_mt5_command_result_clears_entry_cooldown(self):
         """2026-10-10 denetim P0-1: broker reddettiği emri motor 'açıldı' sanmamalı.

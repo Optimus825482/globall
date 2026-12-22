@@ -25,6 +25,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import random
 import tempfile
 import time
+from app.mt5_outbox import Outbox, new_id
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import numpy as np
@@ -968,7 +969,42 @@ def scan_lot_estimate(sym: str, sl_pips: float) -> Optional[float]:
     return _scan_lot_size(sym, sl_pips, balance, pip_val)[0]
 
 
-def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: float, atr_pips: float,
+async def check_automatic_entry_risk(context: Dict[str, Any]) -> Dict[str, Any]:
+    from app import portfolio_risk
+
+    settings = _AUTO_SETTINGS
+    enforce = settings.risk_gate_mode == "enforce"
+    reason = None
+    if settings.risk_kill_switch:
+        reason = "Portföy acil giriş kilidi açık"
+    else:
+        try:
+            if enforce:
+                account = _MT5_STATE.get("account") or {}
+                equity = float(account.get("equity") or 0)
+                if (not math.isfinite(equity) or equity <= 0
+                        or not _MT5_STATE.get("connected") or not _MT5_STATE.get("positions_valid", False)
+                        or time.time() - float(_MT5_STATE.get("last_ping") or 0) > 10):
+                    raise ValueError("güncel özsermaye yok")
+                if not math.isfinite(float(context["lots"])) or float(context["lots"]) <= 0:
+                    raise ValueError("geçerli risk hacmi yok")
+            decision = await asyncio.wait_for(portfolio_risk.check_entry(context, settings), timeout=5.0)
+            if (not isinstance(decision["blocked"], bool)
+                    or (enforce and decision["enforced"] is not True)
+                    or not isinstance(decision["mult"], (float, int))
+                    or not 0 <= decision["mult"] <= 1
+                    or not isinstance(decision["reasons"], list)
+                    or any(not isinstance(row.get("text"), str) for row in decision["reasons"])):
+                raise ValueError("geçersiz risk kararı")
+            return decision
+        except Exception:
+            logger.warning("Portföy risk kararı alınamadı (%s)", context.get("symbol"), exc_info=True)
+            reason = "Portföy risk kararı alınamadı"
+    return {"blocked": enforce or settings.risk_kill_switch, "enforced": enforce, "mult": 1.0,
+            "reasons": [{"text": reason}], "mode": settings.risk_gate_mode}
+
+
+async def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: float, atr_pips: float,
                        score: float, note: str, lots_mult: float = 1.0,
                        meta_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Sohbet "Fırsat taraması": motorun KOMUT KUYRUĞUYLA kayıtlı DEMO MT5 hesabına işlem açar.
@@ -979,6 +1015,8 @@ def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: float,
     varsa açılmaz, lot bakiyenin %`SCAN_RISK_PCT`'ine göre ve motorun kategori tavanlarıyla sınırlı.
     """
     st = _MT5_STATE
+    if _AUTO_SETTINGS.risk_kill_switch:
+        return {"ok": False, "reason": "Portföy acil giriş kilidi açık"}
     if not st.get("connected"):
         return {"ok": False, "reason": "MT5 köprüsü bağlı değil"}
     acct = st.get("account") or {}
@@ -1039,14 +1077,41 @@ def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: float,
     if lots is None:
         return {"ok": False, "reason": why}
     if lots_mult < 1.0:
-        lots = max(0.01, round(math.floor(lots * lots_mult * 100 + 1e-9) / 100.0, 2))
+        lots = math.floor(lots * lots_mult * 100 + 1e-9) / 100.0
+        if lots <= 0:
+            return {"ok": False, "reason": "risk çarpanı sonrası lot minimumun altında"}
+
+    settings = _AUTO_SETTINGS
+    generation = st.get("generation")
+    gate = await check_automatic_entry_risk({
+        "symbol": sym, "direction": direction, "lots": lots, "sl_pips": sl_pips,
+        "pip_size": spec["pip_size"], "pip_val": pip_val,
+        "entry_price": _LIVE_PRICES_CACHE.get(key),
+        "spread_pips": _LIVE_SPREAD_PIPS.get(key, 0.0),
+    })
+    if gate["blocked"]:
+        return {"ok": False, "reason": "portföy risk kapısı: " + "; ".join(
+            r["text"] for r in gate["reasons"][:2]
+        )}
+    if gate["enforced"]:
+        lots = math.floor(lots * float(gate["mult"]) * 100 + 1e-9) / 100.0
+        if lots <= 0:
+            return {"ok": False, "reason": "risk çarpanı sonrası lot minimumun altında"}
+    if (settings is not _AUTO_SETTINGS or generation != st.get("generation") or _AUTO_SETTINGS.risk_kill_switch
+            or not st.get("connected") or not st.get("auto_trade")
+            or st.get("account") != acct or list(st.get("open_positions") or []) != opens):
+        return {"ok": False, "reason": "risk değerlendirmesi sırasında hesap veya ayarlar değişti"}
+    if any(c.get("action") == "OPEN_ORDER" and canonical_symbol(str(c.get("symbol", ""))) == key
+           for c in (st.get("pending_commands") or [])):
+        return {"ok": False, "reason": "bu sembol için bekleyen açılış emri zaten kuyrukta"}
 
     is_gold = "XAU" in sym
     now = time.time()
-    cmd_id = f"CMD-{int(now * 1000) % 1000000}"
-    st["pending_commands"].append({
+    cmd_id = new_id()
+    _enqueue_mt5({
         "id": cmd_id, "action": "OPEN_ORDER", "symbol": sym, "direction": direction, "lots": lots,
         "sl_pips": round(sl_pips, 1), "tp_pips": round(tp_pips, 1),
+        "risk_budget_usd": lots * sl_pips * pip_val,
         "max_positions_per_symbol": _AUTO_SETTINGS.max_positions_per_symbol,
         "be_pips": round(sl_pips * 1.0, 1), "trail_pips": round(sl_pips * 1.2, 1),
         "disable_scalper_be": True,
@@ -4278,6 +4343,16 @@ def _sync_fetch_live_rates() -> Dict[str, float]:
     return {}
 
 
+def _entry_indicator_bar_stale(sym: str, now: float) -> bool:
+    """Aktif tik akışında son M5 kapanışını doğrula (yayın için 15 saniye tolerans)."""
+    tech = _TECHNICAL_CACHE.get(canonical_symbol(sym)) or {}
+    if not tech:
+        return True
+    closed_at = float(tech.get("last_closed_at") or 0)
+    expected = int((now - 15) // 300) * 300
+    return not (math.isfinite(closed_at) and 0 < closed_at <= now and closed_at >= expected)
+
+
 def _rebuild_tech_from_ticks(sym: str) -> None:
     """Skor/RSI/ADX/MACD kapanmış MT5 5m mumundan. Mum kısaysa tik kovası yedek."""
     app = canonical_symbol(sym)
@@ -4299,8 +4374,8 @@ def _rebuild_tech_from_ticks(sym: str) -> None:
     if not tech:
         _TECHNICAL_CACHE.pop(app, None)
         return
-    tick_ts = float(_PRICE_TS.get(app, 0.0) or 0.0)
-    tech["updated_at"] = tick_ts
+    tech["tick_ts"] = float(_PRICE_TS.get(app, 0.0) or 0.0)
+    tech["last_closed_at"] = times[-1] + 300
     tech["source"] = source
     tech["bar_gap"] = _bars_have_gap(bars, 300)
     _TECHNICAL_CACHE[app] = tech
@@ -6037,10 +6112,6 @@ def _apply_canli_sabitler(settings: "ForexAutoPaperSettings") -> "ForexAutoPaper
     settings.fvg_pullback_enabled = CANLI_FVG_ENABLED
     if not settings.fvg_symbols:
         settings.fvg_symbols = list(CANLI_FVG_SYMBOLS)
-    # AUDCAD canlı sabitidir; ayar dosyası eski olsa da kapı açık kalsın.
-    _allowed = [str(s).upper() for s in (settings.allowed_symbols or [])]
-    if "AUDCAD" not in _allowed:
-        settings.allowed_symbols = list(settings.allowed_symbols or []) + ["AUDCAD"]
     settings.risk_gate_mode = "enforce"
     settings.correlation_guard = True
     return settings
@@ -6517,11 +6588,11 @@ def load_persisted_settings() -> Optional[Dict[str, Any]]:
         return None
 
 
-def persist_settings(settings: "ForexAutoPaperSettings") -> bool:
-    """Ayarları diske yazar (atomik). Başarısızlık motoru DURDURMAZ, yalnız loglanır."""
+def persist_settings(settings: "ForexAutoPaperSettings") -> Optional[bool]:
+    """Ayarları atomik yazar. Kalıcılık kapalıysa None döner."""
     # Test koşumunda diske yazma/yükleme yapılmaz (testler arası durum sızmasını önler).
     if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("FOREX_SETTINGS_DISABLE_PERSIST"):
-        return False
+        return None
     try:
         p = _settings_store_path()
         tmp = p + ".tmp"
@@ -6531,7 +6602,7 @@ def persist_settings(settings: "ForexAutoPaperSettings") -> bool:
         return True
     except Exception as exc:
         try:
-            _log_auto_decision("SYSTEM", f"⚠️ Ayarlar diske yazılamadı (bellek-içi kalır): {exc}")
+            _log_auto_decision("SYSTEM", f"⚠️ Ayarlar diske yazılamadı: {exc}")
         except Exception:
             pass
         return False
@@ -6646,22 +6717,105 @@ logger.info(
 _MT5_STATE: Dict[str, Any] = {
     "connected": False,
     "last_ping": 0.0,
-    "auto_trade": True,
-    "account": {
-        "login": 53077151,
-        "name": "ERKAN ERDEM",
-        "server": "ICMarketsSC-Demo",
-        "balance": 1000.0,
-        "equity": 1000.0,
-        "margin": 0.0,
-        "free_margin": 1000.0,
-        "leverage": 5000,
-        "currency": "USD",
-    },
+    "auto_trade": False,
+    "generation": new_id(),
+    "emergency": False,
+    "positions_valid": False,
+    "account": {},
     "open_positions": [],
     "closed_deals": [],
     "pending_commands": [],
 }
+
+_OUTBOX: Optional[Outbox] = None
+
+
+def _outbox():
+    global _OUTBOX
+    if _OUTBOX is None:
+        path = ":memory:" if os.getenv("PYTEST_CURRENT_TEST") else os.path.join(
+            os.path.dirname(_settings_store_path()), "mt5_commands.sqlite3")
+        db = Outbox(path)
+        _MT5_STATE["pending_commands"] = db.load()
+        _MT5_STATE["emergency"] = db.locked() or _MT5_STATE.get("emergency", False)
+        _OUTBOX = db
+    return _OUTBOX
+
+
+def _discard_commands(predicate):
+    db = _outbox()
+    pending = _MT5_STATE["pending_commands"]
+    removed = [c for c in pending if predicate(c)]
+    db.remove([c["id"] for c in removed if c.get("id")])
+    pending[:] = [c for c in pending if c not in removed]
+
+
+def _block_entries(emergency=False):
+    st = _MT5_STATE
+    st["auto_trade"] = False
+    st["generation"] = new_id()
+    if emergency:
+        st["emergency"] = True
+        _outbox().set_lock(True)
+    _discard_commands(lambda c: c.get("action") == "OPEN_ORDER")
+
+
+def _arm_entries():
+    st = _MT5_STATE
+    _outbox()
+    if any(c["action"] == "CLOSE_ALL" for c in st["pending_commands"]):
+        raise HTTPException(409, "Toplu kapatma sonucu bekleniyor.")
+    if st.get("emergency") and (not st.get("positions_valid") or st.get("open_positions")):
+        raise HTTPException(409, "Önce broker pozisyonlarını doğrulayın ve açık işlemleri kapatın.")
+    if not st.get("auto_trade"):
+        st["generation"] = new_id()
+    if st.get("emergency"):
+        _outbox().set_lock(False)
+    st.update(auto_trade=True, emergency=False)
+
+
+def _enqueue_mt5(cmd):
+    db = _outbox()
+    st = _MT5_STATE
+    login = str((st.get("account") or {}).get("login") or "")
+    if not login or not (st.get("account") or {}).get("server"):
+        raise HTTPException(409, "MT5 hesabı doğrulanmadı.")
+    opening = cmd["action"] == "OPEN_ORDER"
+    origin = cmd.setdefault("origin", "auto")
+    if opening and (st.get("emergency") or _AUTO_SETTINGS.risk_kill_switch
+                    or not st.get("positions_valid", True)
+                    or (origin != "manual" and not st.get("auto_trade"))):
+        raise HTTPException(409, "Yeni girişler kilitli veya pozisyon verisi geçersiz.")
+    if opening and (not math.isfinite(float(cmd.get("risk_budget_usd") or 0))
+                    or float(cmd.get("risk_budget_usd") or 0) <= 0):
+        raise HTTPException(422, "Geçerli pozitif risk bütçesi zorunlu.")
+    if not cmd.get("id") or str(cmd["id"]).startswith("CMD-"):
+        cmd["id"] = new_id()
+    cmd.update(account_login=login, account_server=st["account"]["server"], generation=st.setdefault("generation", new_id()),
+               expires_at=time.time() + (15 if opening else 300))
+    db.add(cmd)
+    st["pending_commands"].append(cmd)
+    return cmd
+
+
+def _dispatchable_commands(req, now):
+    st = _MT5_STATE
+    login = str(req.account.get("login") or "")
+    if (req.protocol_version != 2 or not login or not req.account.get("server")
+            or req.account != st.get("account") or _non_demo_live_blocked(req.account.get("server"))):
+        return []
+    def invalid(c):
+        if c.get("expires_at", 0) <= now:
+            return True
+        if c["action"] != "OPEN_ORDER":
+            return False
+        return (c.get("generation") != st["generation"] or _AUTO_SETTINGS.risk_kill_switch
+                or st["emergency"] or (c.get("origin") != "manual" and not st["auto_trade"]))
+    _discard_commands(invalid)
+    return [c for c in st["pending_commands"] if c.get("account_login") == login
+            and c.get("account_server") == req.account["server"]
+            and ((req.positions_valid and st.get("positions_valid")) or c["action"] != "OPEN_ORDER")]
+
 
 # Seri-SL sigortası durumu (yalnız dict mutasyonu kullanılır — döngü içinde yeniden
 # atama yok, bu yüzden `global` bildirimi gerekmez; bkz. globals-shadow regresyon testi)
@@ -7452,7 +7606,7 @@ async def _close_position_internal(pos_id: str, reason: str, exit_price: Optiona
                 if should_close and t_id:
                     already_closing = any(c.get("ticket") == t_id for c in _MT5_STATE.get("pending_commands", []))
                     if not already_closing:
-                        _MT5_STATE["pending_commands"].append({
+                        _enqueue_mt5({
                             "id": f"CMD-CLOSE-{t_id}",
                             "action": "CLOSE_ORDER",
                             "ticket": t_id,
@@ -7806,7 +7960,7 @@ async def _forex_auto_paper_loop():
                                     # Paper kaydı (mt5_ticket yok) MT5 biletiyle eşleşemez → dokunma (#7).
                                     if mt5_pos_id and m_t == mt5_pos_id:
                                         if m_t:
-                                            _MT5_STATE["pending_commands"].append(
+                                            _enqueue_mt5(
                                                 _build_modify_sltp_cmd(
                                                     f"CMD-MODIFY-{m_t}-BE", m_t, pos,
                                                     mpos.get("tp_price", 0.0),
@@ -7909,7 +8063,7 @@ async def _forex_auto_paper_loop():
                                     if t_id:
                                         # TP iptal edildiyse ayna değeri (mpos tp_price) KULLANILMAZ;
                                         # explicit cancel semantiği taşınır (bkz. _build_modify_sltp_cmd).
-                                        _MT5_STATE["pending_commands"].append(
+                                        _enqueue_mt5(
                                             _build_modify_sltp_cmd(
                                                 f"CMD-MODIFY-{t_id}-TR", t_id, pos,
                                                 mpos.get("tp_price", 0.0),
@@ -8032,7 +8186,7 @@ async def _forex_auto_paper_loop():
                     _s3_m_st = int(_s3_m_tech.get("st_dir", 0))
                     m_dir = str(mpos.get("direction", "")).upper()
                     if _s3_m_st != 0 and ((m_dir == "BUY" and _s3_m_st < 0) or (m_dir == "SELL" and _s3_m_st > 0)):
-                        _MT5_STATE["pending_commands"].append({
+                        _enqueue_mt5({
                             "id": f"CMD-CLOSE-{m_t}-S3FLIP",
                             "action": "CLOSE_ORDER",
                             "ticket": m_t,
@@ -8070,7 +8224,7 @@ async def _forex_auto_paper_loop():
                         )
                         if already_closing:
                             continue
-                        _MT5_STATE["pending_commands"].append({
+                        _enqueue_mt5({
                             "id": f"CMD-CLOSE-{m_t}-EOD",
                             "action": "CLOSE_ORDER",
                             "ticket": m_t,
@@ -9207,7 +9361,7 @@ async def _forex_auto_paper_loop():
                     continue
                 _tick_row = ticks.get(sym) or {}
                 _data_why = entry_data_blocked(_tick_row)
-                if _data_why or _tech_is_stale(sym, now_ts):
+                if _data_why or _tech_is_stale(sym, now_ts) or _entry_indicator_bar_stale(sym, now_ts):
                     if now_ts - _LAST_CANDIDATE_LOG_TIME.get(f"{sym}_veri", 0.0) > 30.0:
                         _LAST_CANDIDATE_LOG_TIME[f"{sym}_veri"] = now_ts
                         _log_auto_decision(
@@ -9350,6 +9504,8 @@ async def _forex_auto_paper_loop():
 
                             _flip_tickets: List[Any] = []
                             for mp in matching_mt5:
+                                if mp.get("magic") != 825482:
+                                    continue
                                 if mp.get("direction", "").upper() in opposite_dirs:
                                     # Zararda veya 15 dk'dan yeni pozisyonu REVERSAL_FLIP (Scalper Close) ile
                                     # erken panik-kapatma yapma — kendi SL/TP ve Trailing'i çalışsın.
@@ -9365,17 +9521,16 @@ async def _forex_auto_paper_loop():
                                             for c in _MT5_STATE.get("pending_commands", [])
                                         )
                                         if not already_closing:
-                                            _MT5_STATE["pending_commands"].append({
+                                            _enqueue_mt5({
                                                 "id": f"CMD-CLOSE-{t_id}-FLIP",
                                                 "action": "CLOSE_ORDER",
                                                 "ticket": t_id,
                                                 "symbol": sym,
                                             })
 
-                            _MT5_STATE["pending_commands"] = [
-                                c for c in _MT5_STATE.get("pending_commands", [])
-                                if not (c.get("action") == "OPEN_ORDER" and c.get("symbol", "").upper() == sym and c.get("direction") != new_action)
-                            ]
+                            _discard_commands(lambda c: c.get("action") == "OPEN_ORDER"
+                                              and c.get("symbol", "").upper() == sym
+                                              and c.get("direction") != new_action)
 
                             if _flip_tickets:
                                 _PENDING_FLIP[sym] = {
@@ -10244,18 +10399,23 @@ async def _forex_auto_paper_loop():
 
                 # 8b2. Portföy risk kapısı (deterministik, LLM'den bağımsız; araştırma Alan 3 + kart 2.4/1.6).
                 # shadow modda yalnız günlüğe "engellerdi" yazar; enforce modda engeller / lotu drawdown çarpanıyla küçültür.
+                _risk_settings = _AUTO_SETTINGS
+                _risk_account_login = (_MT5_STATE.get("account") or {}).get("login")
+                _risk_generation = _MT5_STATE.get("generation")
                 try:
                     from app import portfolio_risk as _pr
-                    _rg = await _pr.check_entry({
+                    _rg = await check_automatic_entry_risk({
                         "symbol": sym, "direction": direction, "lots": mt5_lots, "sl_pips": sl_pips,
                         "spread_pips": float(cand.get("spread_pips", 0.0) or 0.0), "pip_size": spec["pip_size"],
                         "pip_val": pip_val, "comm_per_lot": comm_per_lot, "entry_price": entry_p,
                         # TAŞIMA: köprünün sembol kataloğundan (yoksa None → kapı uydurmaz)
                         "swap_long_pips": (_MT5_STATE.get("swaps") or {}).get(sym, {}).get("long"),
                         "swap_short_pips": (_MT5_STATE.get("swaps") or {}).get(sym, {}).get("short"),
-                    }, _AUTO_SETTINGS)
+                    })
                 except Exception as exc:
                     logger.warning("Risk kapısı çağrısı çöktü (%s): %s", sym, exc)
+                    if _AUTO_SETTINGS.risk_gate_mode == "enforce" or _AUTO_SETTINGS.risk_kill_switch:
+                        continue
                     _rg = None
                 if _rg and _rg["blocked"]:
                     if now_ts - _LAST_CANDIDATE_LOG_TIME.get(f"{sym}_riskgate", 0) > 60.0:
@@ -10268,7 +10428,10 @@ async def _forex_auto_paper_loop():
                         )
                     continue
                 if _rg and _rg["enforced"] and _rg["mult"] < 1.0:
+                    original_lots = mt5_lots
                     mt5_lots = _pr.adjust_lots(mt5_lots, _rg["mult"])
+                    if mt5_lots <= 0 or mt5_lots > original_lots * _rg["mult"] + 1e-9:
+                        continue
 
                 # 8c. LLM Trader İncelemesi (ayarlardan açılır): açılıştan ÖNCE ikinci görüş.
                 # VETO modunda karar engelleyici olduğu için beklenir (aday başına en fazla
@@ -10319,6 +10482,11 @@ async def _forex_auto_paper_loop():
                                 )
                             continue
 
+                if (_AUTO_SETTINGS.risk_kill_switch or _risk_settings is not _AUTO_SETTINGS
+                        or _risk_account_login != (_MT5_STATE.get("account") or {}).get("login")
+                        or _risk_generation != _MT5_STATE.get("generation")
+                        or _entry_indicator_bar_stale(sym, time.time())):
+                    continue
                 # IC Markets MT5 bağlıysa doğrudan MT5 emir kuyruğuna ekle
                 if _MT5_STATE.get("connected") and _MT5_STATE.get("auto_trade"):
                     if _non_demo_live_blocked((_MT5_STATE.get("account") or {}).get("server")):
@@ -10332,7 +10500,7 @@ async def _forex_auto_paper_loop():
                                 strategy_label=_c_strat_lbl,
                             )
                         continue
-                    cmd_id = f"CMD-{int(time.time() * 1000) % 1000000}"
+                    cmd_id = new_id()
                     _review_ref = cmd_id
                     # Çıkış planı: köprünün dynamic-exits spec'iyle BİREBİR değerler (ATR'siz,
                     # base_sl=8 default — 2 pencere replay kazananı A davranışı). Değerler pozisyon
@@ -10342,12 +10510,14 @@ async def _forex_auto_paper_loop():
                         sym, base_sl=8.0,
                         base_be=_AUTO_SETTINGS.breakeven_pips,
                         base_trail=_AUTO_SETTINGS.trailing_stop_pips)
-                    _MT5_STATE["pending_commands"].append({
+                    _enqueue_mt5({
                         "id": cmd_id,
                         "action": "OPEN_ORDER",
                         "symbol": sym,
                         "direction": direction,
                         "lots": mt5_lots,
+                        "risk_budget_usd": min(risk_usd - mt5_lots * comm_per_lot,
+                                               mt5_lots * sl_pips * pip_val),
                         "sl_pips": sl_pips,
                         "tp_pips": tp_pips,
                         "max_positions_per_symbol": _AUTO_SETTINGS.max_positions_per_symbol,
@@ -10817,23 +10987,16 @@ async def get_forex_auto_paper_status():
 async def toggle_forex_auto_paper(req: ToggleAutoPaperRequest):
     """Otonom scalper'ı başlatır veya durdurur."""
     global _AUTO_PAPER_TASK, _LAST_GOLD_EXIT_TIME, _LAST_BTC_EXIT_TIME
+    if req.enabled:
+        _arm_entries()
+    else:
+        _block_entries()
     _AUTO_STATE["enabled"] = req.enabled
     _AUTO_SETTINGS.enabled = req.enabled
-    _MT5_STATE["auto_trade"] = req.enabled
-
     if req.enabled:
-        # Kapsam boşsa KALİBRE ODAK setine düş (2026-10-07): tüm FX evrenini otomatik
-        # açmak, 30g replay'de 28/28 negatif çıkan çiftleri motor başlangıcında sessizce
-        # devreye alırdı. Kapsam genişletmesi bilinçli panel seçimi gerektirir.
-        if not _AUTO_SETTINGS.allowed_symbols:
-            _AUTO_SETTINGS.allowed_symbols = ForexAutoPaperSettings().allowed_symbols
-        # İlk start verildiğinde soğuma kalkanını dikkate almaması için sıfırla
-        _LAST_GOLD_EXIT_TIME = 0.0
-        _LAST_BTC_EXIT_TIME = 0.0
-        _LAST_SYMBOL_ENTRY_TIME.clear()
         if _AUTO_PAPER_TASK is None or _AUTO_PAPER_TASK.done():
             _AUTO_PAPER_TASK = asyncio.create_task(_forex_auto_paper_loop())
-            _log_auto_decision("SYSTEM", "IC Markets MT5 Otonom Scalper kullanıcı tarafından ETKİNLEŞTİRİLDİ (Soğuma kalkanı temizlendi, hazır).")
+            _log_auto_decision("SYSTEM", "IC Markets MT5 Otonom Scalper kullanıcı tarafından ETKİNLEŞTİRİLDİ.")
     else:
         if _AUTO_PAPER_TASK and not _AUTO_PAPER_TASK.done():
             _AUTO_PAPER_TASK.cancel()
@@ -10850,20 +11013,9 @@ async def toggle_forex_auto_paper(req: ToggleAutoPaperRequest):
 
 
 def start_forex_auto_paper():
-    """Forex Otonom Scalper motorunu arka planda başlatır."""
-    global _AUTO_PAPER_TASK, _AUTO_STATE, _AUTO_SETTINGS, _MT5_STATE, _LAST_GOLD_EXIT_TIME, _LAST_BTC_EXIT_TIME
-    _AUTO_STATE["enabled"] = True
-    _AUTO_SETTINGS.enabled = True
-    _MT5_STATE["auto_trade"] = True
+    """Restart invalidates all opening permission. Explicit toggle required."""
+    stop_forex_auto_paper()
     _invalidate_status_cache()
-    if not _AUTO_SETTINGS.allowed_symbols:
-        _AUTO_SETTINGS.allowed_symbols = ForexAutoPaperSettings().allowed_symbols
-    _LAST_GOLD_EXIT_TIME = 0.0
-    _LAST_BTC_EXIT_TIME = 0.0
-    _LAST_SYMBOL_ENTRY_TIME.clear()
-    if _AUTO_PAPER_TASK is None or _AUTO_PAPER_TASK.done():
-        _AUTO_PAPER_TASK = asyncio.create_task(_forex_auto_paper_loop())
-        _log_auto_decision("SYSTEM", "Forex Otonom Scalper motoru başlatıldı.")
 
 
 def stop_forex_auto_paper():
@@ -10871,7 +11023,7 @@ def stop_forex_auto_paper():
     global _AUTO_PAPER_TASK, _AUTO_STATE, _AUTO_SETTINGS, _MT5_STATE
     _AUTO_STATE["enabled"] = False
     _AUTO_SETTINGS.enabled = False
-    _MT5_STATE["auto_trade"] = False
+    _block_entries()
     if _AUTO_PAPER_TASK and not _AUTO_PAPER_TASK.done():
         _AUTO_PAPER_TASK.cancel()
         _AUTO_PAPER_TASK = None
@@ -10899,20 +11051,28 @@ async def update_forex_auto_paper_settings(payload: Union[ForexAutoPaperSettings
             body = {k: v for k, v in body.items() if k in provided}
             new_settings = merge_settings_payload(body)
         else:
-            new_settings = merge_settings_payload(payload if isinstance(payload, dict) else {})
+            body = payload if isinstance(payload, dict) else {}
+            new_settings = merge_settings_payload(body)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Ayarlar uygulanamadı: {exc}")
     # Çalışma durumunu koru (motorun durdurulup başlatılması toggle endpoint'iyle yönetilir)
     new_settings.enabled = _AUTO_STATE["enabled"]
+    persisted = persist_settings(new_settings)
+    if persisted is False:
+        raise HTTPException(status_code=503, detail="Ayarlar diske yazılamadı. Önceki ayarlar geçerli.")
     _AUTO_SETTINGS = new_settings
-    persist_settings(_AUTO_SETTINGS)
+    if new_settings.risk_kill_switch:
+        _block_entries()
 
     _log_auto_decision(
         "SYSTEM",
         f"Parametreler güncellendi: Risk: %{new_settings.risk_per_trade_pct}, SL: {new_settings.sl_pips}p, TP: {new_settings.tp_pips}p, BE: {new_settings.breakeven_pips}p, Trailing: {new_settings.trailing_stop_pips}p, Min Skor: {new_settings.min_score}, Max Açık: {new_settings.max_open_positions}, Sembol Başına: {new_settings.max_positions_per_symbol}",
     )
     _invalidate_status_cache()
-    return {"status": "ok", "settings": _AUTO_SETTINGS.model_dump()}
+    effective = new_settings.model_dump()
+    requested = {key: value for key, value in body.items() if key in effective and key != "enabled"}
+    return {"status": "ok", "settings": effective, "requested_settings": requested,
+            "persisted": persisted is True, "persisted_settings": effective if persisted is True else None}
 
 
 def _parse_reset_cutoff(value: str, now_ts: float) -> float:
@@ -11590,8 +11750,8 @@ async def close_forex_position_manually(req: ClosePositionRequest):
         pass
 
     if ticket:
-        cmd_id = f"CMD-CLOSE-{ticket}"
-        _MT5_STATE["pending_commands"].append({
+        cmd_id = new_id()
+        _enqueue_mt5({
             "id": cmd_id,
             "action": "CLOSE_ORDER",
             "ticket": ticket,
@@ -12267,6 +12427,8 @@ async def export_forex_trades_csv(
 
 
 class MT5SyncRequest(BaseModel):
+    protocol_version: int = 1
+    positions_valid: bool = True
     account: Dict[str, Any] = Field(default_factory=dict)
     #: Sembol → {"long": pip, "short": pip, "mode": int} (taşıma kataloğu, 2026-11-10)
     swaps: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
@@ -12337,9 +12499,17 @@ async def sync_mt5_bridge(req: MT5SyncRequest, request: Request = None):
     _MT5_STATE["connected"] = True
     _MT5_STATE["last_ping"] = now_ts
 
+    _outbox()
     if req.account:
-        _MT5_STATE["account"].update(req.account)
-    _MT5_STATE["open_positions"] = restore_position_tags(req.positions)
+        previous = _MT5_STATE["account"].get("login")
+        if previous and (str(previous) != str(req.account.get("login", previous))
+                         or _MT5_STATE["account"].get("server") != req.account.get("server")):
+            _block_entries(emergency=True)
+        _MT5_STATE["account"] = dict(req.account)
+    _MT5_STATE["positions_valid"] = bool(req.positions_valid and req.account.get("login")
+                                         and req.account.get("server"))
+    if req.positions_valid:
+        _MT5_STATE["open_positions"] = restore_position_tags(req.positions)
 
     # Broker mumlarını önbelleğe al (panel grafiği + sinyal motoru bu veriyi kullanır →
     # geçmiş + canlı AYNI broker kotasyonu, baz farkı yok). Anahtar "SYMBOL|interval" (interval küçük harf).
@@ -12483,8 +12653,27 @@ async def sync_mt5_bridge(req: MT5SyncRequest, request: Request = None):
                 _cr_ok = bool(_cr.get("success", False))
                 _cr_err = _cr.get("error") or _cr.get("retcode")
                 _cr_ticket = _cr.get("ticket")
+                _ack_id = _cr.get("cmd_id")
+                _matched = next((c for c in _MT5_STATE["pending_commands"]
+                                 if c.get("id") == _ack_id and c["action"] == _cr_action
+                                 and c.get("account_login") == str(req.account.get("login"))
+                                 and c.get("account_server") == req.account.get("server")), None)
+                if _cr.get("status") == "unknown" or _cr.get("protected") is False:
+                    _MT5_STATE["last_command_result"] = dict(_cr)
+                    _block_entries(emergency=True)
+                    if _matched:
+                        _discard_commands(lambda c: c["id"] == _ack_id)
+                    _log_auto_decision("SYSTEM", f"MT5 sonucu belirsiz veya korumasız: {_ack_id}. Giriş kilitlendi.")
+                    continue
+                if _matched:
+                    if not isinstance(_cr.get("success"), bool):
+                        continue
+                    _discard_commands(lambda c: c["id"] == _ack_id)
+                    _MT5_STATE["last_command_result"] = dict(_cr)
+                elif req.protocol_version == 2:
+                    continue
                 if not _cr_ok:
-                    _wait_txt = "soğuma geri açıldı, yeniden denenecek"
+                    _wait_txt = "broker sonucunu kontrol edin"
                     if _cr_action == "OPEN_ORDER" and _cr_sym:
                         _LAST_SYMBOL_ENTRY_TIME.pop(_cr_sym, None)
                         _wait = register_open_failure(_cr_sym, _cr_err, now_ts)
@@ -12537,11 +12726,8 @@ async def sync_mt5_bridge(req: MT5SyncRequest, request: Request = None):
         commands = []
     else:
         commands = list(_MT5_STATE["pending_commands"])
-        _MT5_STATE["pending_commands"].clear()
 
-    # CANLI YAYIN (2026-11-09): panel bu senkrondan hemen sonra tazelenir.
-    # Yayın hatası bu POST'u ASLA düşürmemeli: köprü başarısız yanıt görürse
-    # komutları tekrar dener ve emirler çift iletilir.
+    # During this await a stop may revoke opening permission. Recheck before return.
     try:
         await _broadcast_fx_state(closed_count=_new_closed_count, ticks=_fx_ticks_payload)
     except Exception as _ws_exc:  # pragma: no cover - savunmacı
@@ -12551,7 +12737,8 @@ async def sync_mt5_bridge(req: MT5SyncRequest, request: Request = None):
         "status": "ok",
         "server_time": now_ts,
         "auto_trade": _MT5_STATE["auto_trade"],
-        "commands": commands,
+        "generation": _MT5_STATE["generation"],
+        "commands": _dispatchable_commands(req, time.time()) if commands else [],
         # Köprüye "panelde bakılan mumları broker'dan çek ve bir sonraki turda
         # `candles` olarak gönder" talimatı (bayat çiftler TTL ile düşer).
         "candle_watch": _get_forex_watch(),
@@ -12668,6 +12855,9 @@ async def get_mt5_bridge_status():
 
     return {
         "connected": is_alive,
+        "positions_valid": is_alive and _MT5_STATE.get("positions_valid", False),
+        "emergency": _MT5_STATE.get("emergency", False),
+        "last_command_result": _MT5_STATE.get("last_command_result"),
         "last_ping_seconds_ago": round(now_ts - _MT5_STATE["last_ping"], 1) if _MT5_STATE["last_ping"] > 0 else None,
         "auto_trade": _MT5_STATE["auto_trade"],
         "account": _MT5_STATE["account"],
@@ -12707,9 +12897,14 @@ async def send_mt5_order(req: MT5ManualOrderRequest):
         lot_cap = min(HARD_MAX_FOREX_LOT, _AUTO_SETTINGS.max_forex_lot)
         actual_lots = round(max(0.01, min(req.lots, lot_cap)), 2)
 
-    cmd_id = f"CMD-{int(time.time() * 1000) % 1000000}"
+    if not req.sl_pips or not math.isfinite(req.sl_pips) or req.sl_pips <= 0:
+        raise HTTPException(422, "Geçerli stop zorunlu.")
+    pip_val = float(get_symbol_trading_specs(req.symbol.upper())["pip_val"])
+    cmd_id = new_id()
     cmd = {
         "id": cmd_id,
+        "origin": "manual",
+        "risk_budget_usd": min(req.lots, actual_lots) * req.sl_pips * pip_val,
         "action": "OPEN_ORDER",
         "symbol": req.symbol.upper(),
         "direction": req.direction.upper(),
@@ -12718,7 +12913,7 @@ async def send_mt5_order(req: MT5ManualOrderRequest):
         "tp_pips": req.tp_pips,
         "comment": req.comment or "Scalper Agent",
     }
-    _MT5_STATE["pending_commands"].append(cmd)
+    _enqueue_mt5(cmd)
     _log_auto_decision("ENTRY", f"🚀 [MT5 Manuel Emir Kuyruğa Alındı]: {actual_lots} Lot {req.direction} {req.symbol} (Limit: {lot_cap})", symbol=req.symbol)
     _invalidate_status_cache()
     return {"status": "queued", "command": cmd}
@@ -12727,13 +12922,14 @@ async def send_mt5_order(req: MT5ManualOrderRequest):
 @router.post("/mt5/close")
 async def close_mt5_position(req: MT5CloseRequest):
     """MT5 köprüsüne belirli bir açık bileti kapatma emri iletir."""
-    cmd_id = f"CMD-CLOSE-{req.ticket}"
+    cmd_id = new_id()
     cmd = {
         "id": cmd_id,
+        "origin": "manual",
         "action": "CLOSE_ORDER",
         "ticket": req.ticket,
     }
-    _MT5_STATE["pending_commands"].append(cmd)
+    _enqueue_mt5(cmd)
     _log_auto_decision("EXIT", f"🛑 [MT5 Kapatma Kuyruğa Alındı]: Bilet #{req.ticket}")
     _invalidate_status_cache()
     return {"status": "queued", "ticket": req.ticket}
@@ -12742,12 +12938,15 @@ async def close_mt5_position(req: MT5CloseRequest):
 @router.post("/mt5/close-all")
 async def close_all_mt5_positions():
     """Tüm açık MT5 pozisyonlarını tek seferde kapatma emri kuyruğa alır."""
-    cmd_id = f"CMD-CLOSE-ALL-{int(time.time()*1000)%10000}"
+    stop_forex_auto_paper()
+    _block_entries(emergency=True)
+    cmd_id = new_id()
     cmd = {
         "id": cmd_id,
+        "origin": "manual",
         "action": "CLOSE_ALL",
     }
-    _MT5_STATE["pending_commands"].append(cmd)
+    _enqueue_mt5(cmd)
     _log_auto_decision("EXIT", "🛑 [MT5 Toplu Kapatma Kuyruğa Alındı]: Tüm açık MT5 pozisyonları kapatılıyor")
     _invalidate_status_cache()
     return {"status": "queued", "command_id": cmd_id}
@@ -12756,7 +12955,10 @@ async def close_all_mt5_positions():
 @router.post("/mt5/toggle-auto")
 async def toggle_mt5_auto_trading(req: MT5ToggleAutoRequest):
     """Sinyallerin doğrudan MT5'e otomatik iletilmesini açar veya kapatır."""
-    _MT5_STATE["auto_trade"] = req.auto_trade
+    if req.auto_trade:
+        _arm_entries()
+    else:
+        _block_entries()
     state_str = "ETKİNLEŞTİRİLDİ" if req.auto_trade else "DURDURULDU"
     _log_auto_decision("SYSTEM", f"⚡ IC Markets MT5 Otomatik Emir İletimi: {state_str}")
     return {"status": "ok", "auto_trade": _MT5_STATE["auto_trade"]}
@@ -12884,16 +13086,19 @@ async def run_opportunity_scan_now():
 async def toggle_opportunity_scan(payload: OpportunityScanToggleRequest = Body(default_factory=OpportunityScanToggleRequest)):
     """Otonom periyodik fırsat taramasını açar/kapatır veya aralığını (5..120 dk) günceller."""
     from app import opportunity_trades
+    changes = {}
     if payload.enabled is not None:
-        _AUTO_SETTINGS.auto_opportunity_scan_enabled = bool(payload.enabled)
+        changes["auto_opportunity_scan_enabled"] = bool(payload.enabled)
     req_interval = payload.interval_min if payload.interval_min is not None else payload.interval_minutes
     if req_interval is not None:
         clamped = max(5, min(120, int(req_interval)))
-        _AUTO_SETTINGS.auto_opportunity_scan_interval_min = clamped
+        changes["auto_opportunity_scan_interval_min"] = clamped
+    if changes:
+        await update_forex_auto_paper_settings(changes)
+    if req_interval is not None:
         # Geri sayımı hemen yeni aralığa güncelle
         last_ts = float(opportunity_trades._AUTO_SCAN_STATE.get("last_run_ts") or time.time())
         opportunity_trades._AUTO_SCAN_STATE["next_run_ts"] = max(time.time() + 5.0, last_ts + clamped * 60.0)
-    persist_settings(_AUTO_SETTINGS)
     return opportunity_trades.get_auto_scan_state()
 
 

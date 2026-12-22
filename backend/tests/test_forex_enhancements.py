@@ -31,6 +31,9 @@ def _bridge_request():
 class TestForexAlgorithmicEnhancements(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
+        from unittest.mock import patch
+        self.enterContext(patch.dict(forex._MT5_STATE, account={"login": 10, "server": "Test-Demo"},
+                                     positions_valid=True, emergency=False))
         # Reset state before each test
         forex._LAST_GOLD_EXIT_TIME = 0.0
         forex._LAST_SYMBOL_ENTRY_TIME.clear()
@@ -175,10 +178,10 @@ class TestForexAlgorithmicEnhancements(unittest.IsolatedAsyncioTestCase):
     # 4. IMPROVED RISK:REWARD & DYNAMIC EXIT TESTS
     # -------------------------------------------------------------------------
     def test_default_risk_reward_ratio(self):
-        """Verify default settings provide favorable R:R ratio >= 1.8 with tight 8.0 pip SL."""
+        """Verify default settings provide favorable R:R ratio >= 1.8 with 12 pip SL."""
         cfg = forex.ForexAutoPaperSettings()
-        self.assertEqual(cfg.sl_pips, 8.0)
-        self.assertEqual(cfg.tp_pips, 20.0)
+        self.assertEqual(cfg.sl_pips, 12.0)
+        self.assertEqual(cfg.tp_pips, 24.0)
         rr_ratio = cfg.tp_pips / cfg.sl_pips
         self.assertGreaterEqual(rr_ratio, 2.0)
         self.assertEqual(cfg.breakeven_pips, 14.0)
@@ -565,13 +568,13 @@ class TestForexAlgorithmicEnhancements(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(profit_btc, 1.00, places=2)
 
     def test_default_risk_and_position_limits(self):
-        """Varsayılan risk bütçesi (FX %5, XAU %3, Endeks %7, Kripto %2), tek pozisyon/sembol ve 0.40R BE."""
+        """Tüm sınıflarda %1, sembol başına iki pozisyon ve 0.40R BE."""
         cfg = forex.ForexAutoPaperSettings()
         self.assertEqual(cfg.max_positions_per_symbol, 2)
-        self.assertEqual(cfg.risk_per_trade_pct, 5.0)
-        self.assertEqual(cfg.risk_gold_pct, 5.0)
-        self.assertEqual(cfg.risk_index_pct, 7.0)
-        self.assertEqual(cfg.risk_crypto_pct, 2.0)
+        self.assertEqual(cfg.risk_per_trade_pct, 1.0)
+        self.assertEqual(cfg.risk_gold_pct, 1.0)
+        self.assertEqual(cfg.risk_index_pct, 1.0)
+        self.assertEqual(cfg.risk_crypto_pct, 1.0)
         self.assertEqual(cfg.loss_streak_limit, 2)
         self.assertEqual(cfg.loss_streak_cooldown_sec, 900.0)
         self.assertEqual(cfg.be_trigger_r_mult, 0.40)
@@ -580,16 +583,11 @@ class TestForexAlgorithmicEnhancements(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(forex.LotCalculatorRequest().risk_percentage, 10.0)
 
     def test_get_symbol_risk_pct(self):
-        """Forex %5, XAUUSD %5, US30/USTEC/NAS100 %7, BTC/Kripto %2 dinamik risk bütçesi kontrolü."""
-        self.assertEqual(forex.get_symbol_risk_pct("EURUSD"), 5.0)
-        self.assertEqual(forex.get_symbol_risk_pct("GBPUSD"), 5.0)
-        self.assertEqual(forex.get_symbol_risk_pct("AUDCAD"), 5.0)
-        self.assertEqual(forex.get_symbol_risk_pct("XAUUSD"), 5.0)
-        self.assertEqual(forex.get_symbol_risk_pct("GOLD"), 5.0)
-        self.assertEqual(forex.get_symbol_risk_pct("BTCUSD"), 2.0)
-        self.assertEqual(forex.get_symbol_risk_pct("US30"), 7.0)
-        self.assertEqual(forex.get_symbol_risk_pct("USTEC"), 7.0)
-        self.assertEqual(forex.get_symbol_risk_pct("NAS100"), 7.0)
+        cfg = forex.ForexAutoPaperSettings()
+        for symbol in ("EURUSD", "GBPUSD", "AUDCAD", "XAUUSD", "GOLD", "BTCUSD", "US30", "USTEC", "NAS100"):
+            self.assertEqual(forex.get_symbol_risk_pct(symbol, cfg), 1.0)
+        cfg.risk_gold_pct = 0.5
+        self.assertEqual(forex.get_symbol_risk_pct("XAUUSD", cfg), 0.5)
 
     def test_same_symbol_pyramiding_limit_three(self):
         """Verify that 3 positions in the same direction are allowed, but the 4th is blocked."""
@@ -684,12 +682,12 @@ class TestForexAlgorithmicEnhancements(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_eth["standard_lots"], 7.14)
         self.assertEqual(res_eth["safe_capped_lots"], 7.14)
 
-    def test_settings_supports_up_to_20_pct_risk_and_99_positions(self):
-        """Verify ForexAutoPaperSettings validates up to 20% risk and 99 max open positions (2026-10-07)."""
-        cfg = forex.ForexAutoPaperSettings(risk_per_trade_pct=20.0, max_open_positions=99)
-        self.assertEqual(cfg.risk_per_trade_pct, 20.0)
+    def test_settings_limit_risk_to_five_pct_and_99_positions(self):
+        cfg = forex.ForexAutoPaperSettings(risk_per_trade_pct=5.0, max_open_positions=99)
+        self.assertEqual(cfg.risk_per_trade_pct, 5.0)
         self.assertEqual(cfg.max_open_positions, 99)
-
+        with self.assertRaises(ValueError):
+            forex.ForexAutoPaperSettings(risk_per_trade_pct=5.01)
 
     def test_dynamic_breakeven_target_calculation(self):
         """BE tetiği: $1+hurdle altı kilitlenmez; üstünde KİLİTLENİR (2026-10-12 düzeltmesi).
@@ -1127,12 +1125,12 @@ class TestTpCancelOnTrail(unittest.IsolatedAsyncioTestCase):
         import collections
         FakePos = collections.namedtuple(
             "_FakePos",
-            "ticket symbol type price_open price_current sl tp volume profit",
+            "ticket symbol type price_open price_current sl tp volume profit magic",
         )
         return FakePos(
             ticket=555001, symbol="EURUSD", type=0,          # 0 = POSITION_TYPE_BUY
             price_open=1.08000, price_current=1.08500, sl=sl, tp=tp,
-            volume=0.5, profit=250.0,
+            volume=0.5, profit=250.0, magic=825482,
         )
 
     # Trailing'in üreteceği SL (price_current − 20 pip). SL'i buraya sabitleyip
@@ -1146,6 +1144,8 @@ class TestTpCancelOnTrail(unittest.IsolatedAsyncioTestCase):
         mt5_bridge.POSITION_EXITS.clear()
         mt5_bridge.CURRENT_SETTINGS.clear()
         mt5_bridge.CURRENT_SETTINGS.update(settings)
+        # Hybrid runner eligibility follows a confirmed partial close.
+        self.enterContext(mock.patch.dict(mt5_bridge.PARTIAL_TP_MAP, {pos.ticket: True}))
         if preseed_trailing:
             mt5_bridge.POSITION_PROTECTION_MAP[pos.ticket] = "TRAILING"
         sent = []
@@ -1155,7 +1155,7 @@ class TestTpCancelOnTrail(unittest.IsolatedAsyncioTestCase):
             return mock.Mock(retcode=mt5_bridge.mt5.TRADE_RETCODE_DONE, comment="ok")
 
         with mock.patch.object(mt5_bridge.mt5, "positions_get", return_value=[pos]), \
-             mock.patch.object(mt5_bridge.mt5, "symbol_info", return_value=mock.Mock(digits=5, volume_min=0.01)), \
+             mock.patch.object(mt5_bridge.mt5, "symbol_info", return_value=mock.Mock(point=0.00001, spread=10, digits=5, volume_min=0.01)), \
              mock.patch.object(mt5_bridge.mt5, "order_send", side_effect=fake_order_send):
             mt5_bridge.check_and_apply_dynamic_exits(be_pips=14.0, trail_pips=20.0)
         return sent
@@ -1206,7 +1206,7 @@ class TestTpCancelOnTrail(unittest.IsolatedAsyncioTestCase):
             return mock.Mock(retcode=mt5_bridge.mt5.TRADE_RETCODE_DONE, comment="ok")
 
         with mock.patch.object(mt5_bridge.mt5, "positions_get", return_value=[self._fake_position(sl=1.07850)]), \
-             mock.patch.object(mt5_bridge.mt5, "symbol_info", return_value=mock.Mock(digits=5)), \
+             mock.patch.object(mt5_bridge.mt5, "symbol_info", return_value=mock.Mock(point=0.00001, spread=10, digits=5)), \
              mock.patch.object(mt5_bridge.mt5, "order_send", side_effect=fake_order_send):
             res = mt5_bridge.execute_modify_sltp(
                 {"ticket": 555001, "sl": 1.08000, "tp": 0.0, "tp_action": "cancel"}
@@ -1227,7 +1227,7 @@ class TestTpCancelOnTrail(unittest.IsolatedAsyncioTestCase):
             return mock.Mock(retcode=mt5_bridge.mt5.TRADE_RETCODE_DONE, comment="ok")
 
         with mock.patch.object(mt5_bridge.mt5, "positions_get", return_value=[self._fake_position(sl=1.07850)]), \
-             mock.patch.object(mt5_bridge.mt5, "symbol_info", return_value=mock.Mock(digits=5)), \
+             mock.patch.object(mt5_bridge.mt5, "symbol_info", return_value=mock.Mock(point=0.00001, spread=10, digits=5)), \
              mock.patch.object(mt5_bridge.mt5, "order_send", side_effect=fake_order_send):
             res = mt5_bridge.execute_modify_sltp({"ticket": 555001, "sl": 1.08000, "tp": 0.0})
 
@@ -1239,7 +1239,7 @@ class TestTpCancelOnTrail(unittest.IsolatedAsyncioTestCase):
         """TP zaten yoksa iptal isteği 'değişiklik yok' döner — boşuna emir gönderilmez."""
         from unittest import mock
         with mock.patch.object(mt5_bridge.mt5, "positions_get", return_value=[self._fake_position(sl=1.08000, tp=0.0)]), \
-             mock.patch.object(mt5_bridge.mt5, "symbol_info", return_value=mock.Mock(digits=5)), \
+             mock.patch.object(mt5_bridge.mt5, "symbol_info", return_value=mock.Mock(point=0.00001, spread=10, digits=5)), \
              mock.patch.object(mt5_bridge.mt5, "order_send", side_effect=AssertionError("emir gönderilmemeliydi")):
             res = mt5_bridge.execute_modify_sltp(
                 {"ticket": 555001, "sl": 1.08000, "tp": 0.0, "tp_action": "cancel"}
@@ -1589,7 +1589,7 @@ class TestChandelierEntryAtrParity(unittest.IsolatedAsyncioTestCase):
         forced_off = forex.merge_settings_payload({"s3_enabled": True, "ls_enabled": True})
         self.assertEqual(forced_off.s3_enabled, forex.CANLI_S3_ENABLED)
         self.assertFalse(forced_off.ls_enabled)
-        self.assertEqual(list(forex.CANLI_CLASSIC_SYMBOLS), ["XAUUSD", "BTCUSD", "US30", "AUDUSD", "AUDCAD"])
+        self.assertEqual(list(forex.CANLI_CLASSIC_SYMBOLS), ["XAUUSD", "BTCUSD", "AUDUSD", "AUDCAD"])
 
         # (c) Sabitlerin kendisi kanıtlanmış değerler olmalı (sessiz kayma yakalanır)
         # 2026-11-09: 0.3 → 0.1. Aynı 14 gün XAU+BTC replay'inde net $62,020→$101,357,
@@ -1706,12 +1706,12 @@ class TestChandelierTrailingBridge(unittest.IsolatedAsyncioTestCase):
         import collections
         FakePos = collections.namedtuple(
             "_FakeChandPos",
-            "ticket symbol type price_open price_current sl tp volume profit",
+            "ticket symbol type price_open price_current sl tp volume profit magic",
         )
         return FakePos(
             ticket=self.TICKET, symbol="EURUSD", type=0,          # 0 = POSITION_TYPE_BUY
             price_open=self.ENTRY_P, price_current=self.CUR_P, sl=sl, tp=tp,
-            volume=0.5, profit=250.0,
+            volume=0.5, profit=250.0, magic=825482,
         )
 
     @staticmethod
@@ -1741,7 +1741,7 @@ class TestChandelierTrailingBridge(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(mt5_bridge.mt5, "positions_get", return_value=[pos]), \
              mock.patch.object(mt5_bridge.mt5, "symbol_info",
-                               return_value=mock.Mock(digits=5, volume_min=0.01)), \
+                               return_value=mock.Mock(point=0.00001, spread=10, digits=5, volume_min=0.01)), \
              mock.patch.object(mt5_bridge.mt5, "order_send", side_effect=fake_order_send), \
              mock.patch.object(mt5_bridge, "_compute_atr_pips",
                                return_value=current_atr_pips, create=True):
@@ -1760,13 +1760,13 @@ class TestChandelierTrailingBridge(unittest.IsolatedAsyncioTestCase):
 
     # 2. GİRİŞ ATR'si kullanılır — CARİ ATR DEĞİL
     def test_chandelier_uses_entry_atr_not_current(self):
-        """entry_atr_pips=40 ile SL `mfe − 0.3×40`; cari ATR (100) yok sayılmalı."""
+        """entry_atr_pips=40 ile SL `mfe − max(0.35, 0.3)×40`; cari ATR (100) yok sayılmalı."""
         mt5_bridge.POSITION_MFE_PIPS[self.TICKET] = 60.0
         mt5_bridge.POSITION_EXITS[self.TICKET] = {"entry_atr_pips": 40.0, "trail_pips": 20.0}
         pos = self._fake_position(sl=1.07850)
         sent = self._run_bridge(self._settings(0.3), pos, current_atr_pips=100.0)
-        exp_entry = round(self.ENTRY_P + (60.0 - 0.3 * 40.0) * 0.0001, 5)   # 1.0848
-        exp_cur = round(self.ENTRY_P + (60.0 - 0.3 * 100.0) * 0.0001, 5)    # 1.0830
+        exp_entry = round(self.ENTRY_P + (60.0 - 0.35 * 40.0) * 0.0001, 5)   # 1.0846
+        exp_cur = round(self.ENTRY_P + (60.0 - 0.35 * 100.0) * 0.0001, 5)    # 1.0825
         self.assertNotEqual(exp_entry, exp_cur, "iki ATR kaynağı ayırt edici olmalı")
         self.assertEqual(len(sent), 1)
         self.assertEqual(

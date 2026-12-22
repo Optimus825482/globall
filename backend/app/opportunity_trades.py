@@ -541,21 +541,6 @@ async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str
     except Exception as exc:  # noqa: BLE001
         logger.warning("Fırsat seri-SL soğuma kapısı hatası (%s): %s", sym, exc)
 
-    # Portföy risk kapısı (shadow: yalnız günlük; enforce: engeller / lotu küçültür). Fırsat işlemi de aynı kapıdan geçer.
-    try:
-        from app import portfolio_risk
-        est = fx.scan_lot_estimate(sym, plan["sl_pips"])
-        if est:
-            gate = await portfolio_risk.check_entry({"symbol": sym, "direction": plan["direction"], "lots": est,
-                                                     "sl_pips": plan["sl_pips"], "pip_size": spec.get("pip_size"),
-                                                     "pip_val": spec.get("pip_val"), "entry_price": plan["entry_price"]}, fx._AUTO_SETTINGS)
-            if gate["blocked"]:
-                skipped.append({"symbol": sym, "reason": "portföy risk kapısı: " + "; ".join(r["text"] for r in gate["reasons"][:2])})
-                return
-            if gate["enforced"]:
-                lots_mult *= float(gate["mult"])
-    except Exception as exc:  # noqa: BLE001 - kapı hatası fırsat taramasını durdurmaz ama günlüğe düşer
-        logger.warning("Fırsat risk kapısı hatası (%s): %s", sym, exc)
     lots_mult = max(MIN_SIZE_MULT, lots_mult * float(plan.get("size_mult") or 1.0)) if plan.get("size_mult", 1.0) < 1.0 else lots_mult
     open_kwargs: Dict[str, Any] = {}
     try:
@@ -567,7 +552,7 @@ async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str
             open_kwargs["meta_context"] = meta_context
     except Exception:  # noqa: BLE001
         pass
-    res = fx.open_scan_position(sym, plan["direction"], plan["sl_pips"], plan["tp_pips"], plan["atr_pips"],
+    res = await fx.open_scan_position(sym, plan["direction"], plan["sl_pips"], plan["tp_pips"], plan["atr_pips"],
                                 float(plan.get("score") or 0), plan["note"], lots_mult, **open_kwargs)
     if not res.get("ok"):
         skipped.append({"symbol": sym, "reason": res.get("reason", "emir yazılamadı")})

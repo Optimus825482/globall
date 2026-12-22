@@ -10,12 +10,16 @@ from __future__ import annotations
 import argparse
 import calendar
 import datetime
+import math
 import json
 import os
+from pathlib import Path
+import sqlite3
 import sys
 import time
 import urllib.request
 import urllib.error
+import uuid
 
 # Windows konsolunda Türkçe cp1254 karakter kodlaması hatasını önle
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -40,6 +44,8 @@ DEFAULT_SERVER = os.environ.get("MT5_SERVER", "ICMarketsSC-Demo")
 DEFAULT_API_URL = os.environ.get("SCALPER_API_URL", "https://global.erkanerdem.online")
 
 # Sert Risk Sınırları (Broker tavanı)
+BRIDGE_MAGIC = 825482
+COMMAND_JOURNAL = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Globall" / "mt5-command-journal.sqlite3"
 HARD_MAX_FOREX_LOT = 50.0
 HARD_MAX_GOLD_LOT = 50.0
 HARD_MIN_GOLD_COOLDOWN_SEC = 60.0
@@ -569,10 +575,56 @@ def get_symbol_trading_specs(
     }
 
 
-def execute_market_order(cmd: dict) -> dict:
+def _trade_result(res, requested_volume: float) -> dict:
+    if res is None:
+        return {"success": False, "status": "unknown", "error": str(mt5.last_error())}
+    code = res.retcode
+    result = {
+        "retcode": code, "broker_order": getattr(res, "order", None),
+        "broker_deal": getattr(res, "deal", None),
+    }
+    partial = code == getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010)
+    if partial or code == mt5.TRADE_RETCODE_DONE:
+        volume = float(getattr(res, "volume", 0.0) or (0.0 if partial else requested_volume))
+        return dict(result, success=True, status="partial" if partial else "filled",
+                    filled_volume=volume, remaining_volume=max(0.0, requested_volume - volume))
+    # Kabul edilmiş veya bağlantısı kesilmiş emir sonradan gerçekleşebilir.
+    status = "unknown" if code in (10008, 10012, 10031) else "rejected"
+    return dict(result, success=False, status=status, error=str(res.comment))
+
+
+def _filled_position(res, symbol: str):
+    deal = getattr(res, "deal", 0)
+    order = getattr(res, "order", 0)
+    if not order or not deal:
+        return None
+    # History and position snapshots may become visible in separate terminal calls.
+    for attempt in range(3):
+        # Some Python terminal builds resolve ticket by deal, others by order.
+        # Never infer ownership from volume, symbol or direction alone.
+        position_id = 0
+        for key in dict.fromkeys((deal, order)):
+            deals = mt5.history_deals_get(ticket=key) or ()
+            position_id = next((d.position_id for d in deals
+                                if d.ticket == deal and d.order == order), 0)
+            if position_id:
+                break
+        if position_id:
+            positions = mt5.positions_get(symbol=symbol) or ()
+            for position in positions:
+                if getattr(position, "identifier", position.ticket) == position_id:
+                    return position
+        if attempt < 2:
+            time.sleep(0.1)
+    return None
+
+
+def execute_market_order(cmd: dict, *, settings: dict | None = None) -> dict:
     """MT5 üzerinde piyasa emri açar."""
     raw_symbol = cmd.get("symbol", "EURUSD").upper()
     direction = cmd.get("direction", "BUY").upper()
+    if direction not in ("BUY", "SELL"):
+        return {"success": False, "error": "Geçersiz emir yönü"}
     raw_lots = float(cmd.get("lots", 0.01))
     sl_pips = float(cmd.get("sl_pips", 12.0))
     tp_pips = float(cmd.get("tp_pips", 22.0))
@@ -631,7 +683,7 @@ def execute_market_order(cmd: dict) -> dict:
         return {"success": False, "error": err}
 
     tick = mt5.symbol_info_tick(symbol)
-    if not tick:
+    if not tick or not (0 < tick.bid <= tick.ask < math.inf):
         err = f"Canlı fiyat alınamadı: {symbol}"
         print(f"  ❌ [İŞLEM BAŞARISIZ]: {err}")
         return {"success": False, "error": err}
@@ -653,45 +705,17 @@ def execute_market_order(cmd: dict) -> dict:
         configured_cap = HARD_MAX_FOREX_LOT
     else:
         configured_cap = float(CURRENT_SETTINGS.get("max_forex_lot", HARD_MAX_FOREX_LOT))
-    lot_ceiling = min(max_vol, max(min_vol, configured_cap))
+    lot_ceiling = min(max_vol, configured_cap)
 
-    lots = min(raw_lots, lot_ceiling)
-    if lots < raw_lots:
-        # Sessiz kırpma yok: motor lotu risk bütçesinden hesaplıyor, kırpma riski
-        # değiştirir → operatör bunu log'da görmeli.
-        print(f"  ⚠️ [LOT KIRPILDI]: Talep {raw_lots} lot → {lots} lot (tavan {lot_ceiling} = min(broker {max_vol}, config {configured_cap}), {symbol})")
-    if lots < min_vol:
-        print(f"  ℹ️ [LOT DÜZENLENDİ]: Talep edilen {raw_lots} lot sembol minimumu {min_vol} lotun altında! {min_vol} lot olarak ayarlandı ({symbol})")
-        lots = min_vol
+    # Sorgu hatası ile gerçekten boş portföyü ayır. Yön değişimi ayrı kapatma
+    # komutuyla ve kapanış teyidiyle yapılır.
+    active_now = mt5.positions_get()
+    if active_now is None:
+        return {"success": False, "error": "Pozisyon sorgusu başarısız"}
+    active_now = [p for p in active_now if p.symbol in (symbol, raw_symbol)]
+    if any((p.type == mt5.POSITION_TYPE_BUY) != (direction == "BUY") for p in active_now):
+        return {"success": False, "error": "Ters pozisyonun kapanışı teyit edilmedi"}
 
-    # Step yuvarlama
-    if step_vol > 0:
-        steps = round((lots - min_vol) / step_vol)
-        lots = round(min_vol + (steps * step_vol), 2)
-    lots = round(max(min_vol, min(lots, max_vol)), 2)
-
-    # Reversal Flip Kontrolü: Aynı sembolde ters yönde pozisyon varsa önce kapat
-    open_positions = (mt5.positions_get(symbol=symbol) or []) + (mt5.positions_get(symbol=raw_symbol) or [])
-    checked_tickets = set()
-    for pos in open_positions:
-        if pos.ticket in checked_tickets:
-            continue
-        checked_tickets.add(pos.ticket)
-        pos_dir = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
-        if pos_dir != direction:
-            print(f"  🔄 [TREND DÖNÜŞÜ (FLIP)]: Bilet #{pos.ticket} {pos_dir} pozisyonu kapatılıyor -> Yeni {direction} açılacak...")
-            execute_close_order({"ticket": pos.ticket})
-            time.sleep(0.3)
-
-    # Aynı sembolde aynı yönde maksimum 3 pozisyon ve Kârdaki Pozisyona Ekleme denetimi
-    _raw_active = (mt5.positions_get(symbol=symbol) or []) + (mt5.positions_get(symbol=raw_symbol) or [])
-    # Ticket bazlı tekrar eleme (symbol == raw_symbol olduğunda çift sayımı engeller)
-    _seen = set()
-    active_now = []
-    for _p in _raw_active:
-        if _p.ticket not in _seen:
-            _seen.add(_p.ticket)
-            active_now.append(_p)
     # Aynı sembolde aynı yönde maksimum açık pozisyon kontrolü (Varsayılan: 2)
     max_pos = int(cmd.get("max_positions_per_symbol") or CURRENT_SETTINGS.get("max_positions_per_symbol", 2))
     same_dir_positions = [p for p in active_now
@@ -754,6 +778,32 @@ def execute_market_order(cmd: dict) -> dict:
         if tp_pips > 0 and tp >= price - min_stop_dist:
             tp = round(price - min_stop_dist, digits)
 
+    # order_calc_profit hesabın para birimini kullanır. USD bütçesini bir başka
+    # para birimiyle karşılaştırmak için kur bilgisi gerekir.
+    account = mt5.account_info()
+    if not account or getattr(account, "currency", "") != "USD":
+        return {"success": False, "error": "USD risk bütçesi için USD MT5 hesabı gerekli"}
+    if active_now and getattr(account, "margin_mode", None) != getattr(mt5, "ACCOUNT_MARGIN_MODE_RETAIL_HEDGING", 2):
+        return {"success": False, "error": "Netting hesabında mevcut pozisyona ekleme engellendi"}
+    if str(account.login) != str(cmd.get("account_login", "")):
+        return {"success": False, "error": "Emir hesabı değişti"}
+    budget = float(cmd.get("risk_budget_usd") or 0)
+    if not all(math.isfinite(n) and n > 0 for n in (budget, raw_lots, price, sl, min_vol, step_vol, lot_ceiling)):
+        return {"success": False, "error": "Geçerli risk bütçesi, lot ve SL gerekli"}
+    if (direction == "BUY" and sl >= price) or (direction == "SELL" and sl <= price):
+        return {"success": False, "error": "SL giriş fiyatının yanlış tarafında"}
+    minimum_pnl = mt5.order_calc_profit(order_type, symbol, min_vol, price, sl)
+    if minimum_pnl is None or not math.isfinite(minimum_pnl) or minimum_pnl >= 0:
+        return {"success": False, "error": "Broker stop riski hesaplanamadı"}
+    maximum_lots = min(raw_lots, lot_ceiling, min_vol * budget / -minimum_pnl)
+    if maximum_lots < min_vol:
+        return {"success": False, "error": "Minimum lot istenen hacmi veya risk bütçesini aşıyor"}
+    steps = math.floor((maximum_lots - min_vol) / step_vol + 1e-9)
+    lots = round(min_vol + steps * step_vol, 8)
+    pnl = mt5.order_calc_profit(order_type, symbol, lots, price, sl)
+    if pnl is None or not math.isfinite(pnl) or not 0 < -pnl <= budget + 1e-8:
+        return {"success": False, "error": "Son emir hacmi için stop riski doğrulanamadı"}
+
     # Dolum modunu broker desteğine göre seç (bitmask: 1=FOK, 2=IOC)
     filling = mt5.ORDER_FILLING_IOC
     if s_info.filling_mode & 2:
@@ -772,7 +822,7 @@ def execute_market_order(cmd: dict) -> dict:
         "sl": sl,
         "tp": tp,
         "deviation": 25,
-        "magic": 825482,
+        "magic": BRIDGE_MAGIC,
         "comment": comment,
         "type_time": mt5.ORDER_TIME_GTC,
         "type_filling": filling,
@@ -781,48 +831,39 @@ def execute_market_order(cmd: dict) -> dict:
     # 2026-10-28 kayma ölçümü: gönderim anı spread'i (pip) ve gecikme
     _slip_spread_pips = round((float(tick.ask) - float(tick.bid)) / pip_size, 2) if pip_size > 0 else None
     _slip_t0 = time.time()
+    validation = _validate_command(cmd, settings) if settings is not None else None
+    if validation:
+        return validation
     res = mt5.order_send(req)
     _slip_latency_ms = round((time.time() - _slip_t0) * 1000.0, 1)
-    # 10016: Invalid stops kurtarma (Broker piyasa emrinde anlık stop kabul etmezse stopsız açıp hemen SL/TP ekler)
-    if (not res or res.retcode == 10016) and (sl > 0 or tp > 0):
-        print(f"  ⚠️ [INVALID STOPS DÜZELTME]: Broker doğrudan stop kabul etmedi ({res.comment if res else 'None'}). Stopsız açılıp hemen SL/TP atanıyor...")
-        req_nostops = dict(req)
-        req_nostops["sl"] = 0.0
-        req_nostops["tp"] = 0.0
-        res2 = mt5.order_send(req_nostops)
-        if res2 and res2.retcode == mt5.TRADE_RETCODE_DONE:
-            res = res2
-            time.sleep(0.15)
-            # Pozisyona hemen SL/TP ekle
-            for p in (mt5.positions_get(symbol=symbol) or []):
-                p_dir = "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"
-                if p_dir == direction and abs(float(p.volume) - lots) < 1e-6:
-                    mod_req = {
-                        "action": mt5.TRADE_ACTION_SLTP,
-                        "position": p.ticket,
-                        "symbol": symbol,
-                        "sl": sl,
-                        "tp": tp,
-                    }
-                    mod_res = mt5.order_send(mod_req)
-                    if mod_res and mod_res.retcode == mt5.TRADE_RETCODE_DONE:
-                        print(f"  🎯 [STOPLAR EKLENDİ]: Bilet #{p.ticket} -> SL: {sl}, TP: {tp}")
-                    else:
-                        print(f"  ⚠️ [STOP EKLEME UYARISI]: Bilet #{p.ticket} SLTP ({mod_res.comment if mod_res else 'Hata'}) - Dinamik takip devrede")
-                    break
+    result = _trade_result(res, lots)
+    if not result["success"]:
+        return result
 
-    if res and res.retcode == mt5.TRADE_RETCODE_DONE:
-        print(f"  ⚡ [İŞLEM AÇILDI]: Bilet #{res.order} | {symbol} {direction} {lots} Lot @ {price} (TP: {tp}, SL: {sl})")
+    position = _filled_position(res, symbol)
+    protected = bool(position and _bridge_owned(position) and (
+        0 < position.sl >= sl - point / 2 if direction == "BUY"
+        else 0 < position.sl <= sl + point / 2
+    ))
+    result.update({
+        "ticket": position.ticket if position else None,
+        "protected": protected,
+        "price": price,
+        "fill_price": float(getattr(res, "price", 0.0) or 0.0) or None,
+        "req_price": float(price),
+        "spread_pips_exec": _slip_spread_pips,
+        "latency_ms": _slip_latency_ms,
+        "exec_ts": time.time(),
+    })
+    if not protected:
+        result.update(status="unknown", success=False, error="Gerçekleşen işlemin broker SL'si doğrulanamadı")
+    if protected:
         # Kısmi Kâr Al hedefini açılan pozisyona bağla (server: partial_pips)
         partial_pips = float(cmd.get("partial_pips", 0.0) or 0.0)
         if partial_pips > 0 and bool(CURRENT_SETTINGS.get("partial_tp_enabled", True)):
-            time.sleep(0.2)
-            for p in (mt5.positions_get(symbol=symbol) or []):
-                p_dir = "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"
-                if p_dir == direction and abs(float(p.volume) - lots) < 1e-6 and p.ticket not in PARTIAL_TP_MAP:
-                    PARTIAL_TP_MAP[p.ticket] = {"target_pips": partial_pips, "done": False}
-                    print(f"  💰 [KISMİ TP PLANI]: Bilet #{p.ticket} ilk kâr hedefi +{partial_pips:.1f}p")
-                    break
+            if position.ticket not in PARTIAL_TP_MAP:
+                PARTIAL_TP_MAP[position.ticket] = {"target_pips": partial_pips, "done": False}
+                print(f"  💰 [KISMİ TP PLANI]: Bilet #{position.ticket} ilk kâr hedefi +{partial_pips:.1f}p")
         # Pozisyon bazlı BE/Trail çıkış planı (server: be_pips/trail_pips/be_lock_ratio — ATR'li).
         # Yoksa dynamic exits mevcut ATR'siz spec fallback'ine düşer (eski davranış korunur).
         cmd_be = float(cmd.get("be_pips", 0.0) or 0.0)
@@ -831,37 +872,22 @@ def execute_market_order(cmd: dict) -> dict:
         cmd_tp_cancel = cmd.get("tp_cancel_on_trail", None)
         cmd_sl_pips = float(cmd.get("sl_pips", 0.0) or 0.0)
         if cmd_be > 0 or cmd_trail > 0 or cmd_disable_be or cmd_tp_cancel is not None or cmd_sl_pips > 0:
-            time.sleep(0.1)
-            for p in (mt5.positions_get(symbol=symbol) or []):
-                p_dir = "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"
-                if p_dir == direction and abs(float(p.volume) - lots) < 1e-6 and p.ticket not in POSITION_EXITS:
-                    POSITION_EXITS[p.ticket] = {
-                        "be_pips": cmd_be,
-                        "trail_pips": cmd_trail,
-                        "be_lock_ratio": float(cmd.get("be_lock_ratio", 0.0) or 0.0),
-                        "sl_pips": cmd_sl_pips,
-                        # 2026-10-13: Motor OPEN_ORDER cmd'si giriş ATR'sini (pips) taşıyorsa sakla;
-                        # chandelier bunu köprü-içi yeniden hesaplamaya TERCİH eder (motor köprü tutarlılığı).
-                        "entry_atr_pips": float(cmd.get("entry_atr_pips", 0.0) or 0.0),
-                        "disable_scalper_be": cmd_disable_be,
-                        "tp_cancel_on_trail": cmd_tp_cancel,
-                        "hurst_regime": str(cmd.get("hurst_regime") or "UNKNOWN"),
-                        "hmm_regime": str(cmd.get("hmm_regime") or "UNKNOWN"),
-                    }
-                    print(f"  🎯 [ÇIKIŞ PLANI]: Bilet #{p.ticket} BE {cmd_be:.1f}p / Trail {cmd_trail:.1f}p (motor cmd)")
-                    break
-        return {"success": True, "ticket": res.order, "price": price,
-                # kayma ölçümü: gerçek fill (res.price) vs istek fiyatı (tick)
-                "fill_price": float(getattr(res, "price", 0.0) or 0.0) or None,
-                "req_price": float(price),
-                "spread_pips_exec": _slip_spread_pips,
-                "latency_ms": _slip_latency_ms,
-                "exec_ts": time.time(),
-                "retcode": getattr(res, "retcode", None)}
-    else:
-        comment_err = res.comment if res else str(mt5.last_error())
-        print(f"  ❌ [İŞLEM BAŞARISIZ]: {comment_err} (Kod: {res.retcode if res else 'None'})")
-        return {"success": False, "error": comment_err}
+            if position.ticket not in POSITION_EXITS:
+                POSITION_EXITS[position.ticket] = {
+                    "be_pips": cmd_be,
+                    "trail_pips": cmd_trail,
+                    "be_lock_ratio": float(cmd.get("be_lock_ratio", 0.0) or 0.0),
+                    "sl_pips": cmd_sl_pips,
+                    # 2026-10-13: Motor OPEN_ORDER cmd'si giriş ATR'sini (pips) taşıyorsa sakla;
+                    # chandelier bunu köprü-içi yeniden hesaplamaya TERCİH eder (motor köprü tutarlılığı).
+                    "entry_atr_pips": float(cmd.get("entry_atr_pips", 0.0) or 0.0),
+                    "disable_scalper_be": cmd_disable_be,
+                    "tp_cancel_on_trail": cmd_tp_cancel,
+                    "hurst_regime": str(cmd.get("hurst_regime") or "UNKNOWN"),
+                    "hmm_regime": str(cmd.get("hmm_regime") or "UNKNOWN"),
+                }
+                print(f"  🎯 [ÇIKIŞ PLANI]: Bilet #{position.ticket} BE {cmd_be:.1f}p / Trail {cmd_trail:.1f}p (motor cmd)")
+    return result
 
 
 def _swap_catalog(symbols) -> dict:
@@ -885,21 +911,23 @@ def _swap_catalog(symbols) -> dict:
     return out
 
 
+def _bridge_owned(position) -> bool:
+    return getattr(position, "magic", None) == BRIDGE_MAGIC
+
+
 def execute_close_order(cmd: dict) -> dict:
     """Belirli bir MT5 açık pozisyonunu kapatır."""
     ticket = int(cmd.get("ticket", 0))
-    now_t = time.time()
-    if ticket in RECENTLY_CLOSED_TICKETS or ticket in KNOWN_DEAL_TICKETS:
-        print(f"  ℹ️ [MÜKERRER EMİR ATLANDI]: Bilet #{ticket} zaten az önce kapatılmış.")
-        return {"success": True, "ticket": ticket, "already_closed": True}
-
     positions = mt5.positions_get(ticket=ticket)
+    if positions is None:
+        return {"success": False, "status": "unknown", "error": "Pozisyon sorgusu başarısız"}
     if not positions:
-        return {"success": False, "error": f"Pozisyon #{ticket} bulunamadı veya kapalı"}
+        return {"success": True, "status": "filled", "ticket": ticket, "already_closed": True}
 
     pos = positions[0]
+    if cmd.get("origin") != "manual" and not _bridge_owned(pos):
+        return {"success": False, "status": "rejected", "error": "Pozisyon köprüye ait değil"}
     symbol = pos.symbol
-    direction = "SELL" if pos.type == mt5.POSITION_TYPE_BUY else "BUY"
     order_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
 
     s_info = mt5.symbol_info(symbol)
@@ -922,14 +950,25 @@ def execute_close_order(cmd: dict) -> dict:
         "position": ticket,
         "price": price,
         "deviation": 25,
-        "magic": 825482,
+        "magic": BRIDGE_MAGIC,
         "comment": "Scalper Close",
         "type_time": mt5.ORDER_TIME_GTC,
         "type_filling": filling,
     }
 
+    validation = _validate_command(cmd, {})
+    if validation:
+        return validation
     res = mt5.order_send(req)
-    if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+    result = _trade_result(res, pos.volume)
+    result["ticket"] = ticket
+    if result["status"] == "filled":
+        remaining = mt5.positions_get(ticket=ticket)
+        if remaining is None:
+            return dict(result, success=False, status="unknown", error="Kapanış doğrulanamadı")
+        if remaining:
+            return dict(result, success=False, status="partial", remaining_volume=remaining[0].volume,
+                        error="Broker'da açık pozisyon kaldı")
         _close_reason = str(cmd.get("reason") or "").strip()
         _reason_suffix = f" | Sebep: {_close_reason}" if _close_reason else ""
         print(f"  🏁 [POZİSYON KAPATILDI]: Bilet #{ticket} | {symbol} Kapatıldı @ {price}{_reason_suffix}")
@@ -940,11 +979,9 @@ def execute_close_order(cmd: dict) -> dict:
         if "BTC" in symbol:
             global LAST_BTC_EXIT_TIME
             LAST_BTC_EXIT_TIME = time.time()
-        return {"success": True, "ticket": ticket}
-    else:
-        comment_err = res.comment if res else str(mt5.last_error())
-        print(f"  ❌ [KAPATMA HATASI]: {comment_err}")
-        return {"success": False, "error": comment_err}
+    elif result["status"] == "partial":
+        result.update(success=False, error="Pozisyon kısmen kapandı")
+    return result
 
 
 def execute_close_partial(cmd: dict) -> dict:
@@ -952,10 +989,14 @@ def execute_close_partial(cmd: dict) -> dict:
     ticket = int(cmd.get("ticket", 0))
     volume = float(cmd.get("volume", 0.0))
     positions = mt5.positions_get(ticket=ticket)
+    if positions is None:
+        return {"success": False, "status": "unknown", "error": "Pozisyon sorgusu başarısız"}
     if not positions:
         return {"success": False, "error": f"Pozisyon #{ticket} bulunamadı veya kapalı"}
 
     pos = positions[0]
+    if cmd.get("origin") != "manual" and not _bridge_owned(pos):
+        return {"success": False, "status": "rejected", "error": "Pozisyon köprüye ait değil"}
     symbol = pos.symbol
     s_info = mt5.symbol_info(symbol)
     min_vol = float(s_info.volume_min) if s_info and s_info.volume_min > 0 else 0.01
@@ -997,13 +1038,11 @@ def execute_close_partial(cmd: dict) -> dict:
         "type_filling": filling,
     }
 
-    res = mt5.order_send(req)
-    if res and res.retcode == mt5.TRADE_RETCODE_DONE:
-        print(f"  💰 [KISMİ KAPATMA]: Bilet #{ticket} | {symbol} {volume} lot kapatıldı @ {price}")
-        return {"success": True, "ticket": ticket, "volume": volume}
-    comment_err = res.comment if res else str(mt5.last_error())
-    print(f"  ❌ [KISMİ KAPATMA HATASI]: {comment_err}")
-    return {"success": False, "error": comment_err}
+    validation = _validate_command(cmd, {})
+    if validation:
+        return validation
+    result = _trade_result(mt5.order_send(req), volume)
+    return dict(result, ticket=ticket)
 
 
 def execute_modify_sltp(cmd: dict) -> dict:
@@ -1021,10 +1060,14 @@ def execute_modify_sltp(cmd: dict) -> dict:
     tp = float(cmd.get("tp", 0.0))
     cancel_tp = str(cmd.get("tp_action", "") or "").strip().lower() == "cancel"
     positions = mt5.positions_get(ticket=ticket)
+    if positions is None:
+        return {"success": False, "status": "unknown", "error": "Pozisyon sorgusu başarısız"}
     if not positions:
         return {"success": False, "error": f"Pozisyon #{ticket} bulunamadı"}
 
     pos = positions[0]
+    if cmd.get("origin") != "manual" and not _bridge_owned(pos):
+        return {"success": False, "status": "rejected", "error": "Pozisyon köprüye ait değil"}
     symbol = pos.symbol
     s_info = mt5.symbol_info(symbol)
     digits = s_info.digits if s_info else 5
@@ -1047,6 +1090,9 @@ def execute_modify_sltp(cmd: dict) -> dict:
         "tp": tp,
     }
 
+    validation = _validate_command(cmd, {})
+    if validation:
+        return validation
     res = mt5.order_send(req)
     if res and res.retcode == mt5.TRADE_RETCODE_DONE:
         if cancel_tp:
@@ -1058,26 +1104,34 @@ def execute_modify_sltp(cmd: dict) -> dict:
     else:
         err_msg = res.comment if res else str(mt5.last_error())
         print(f"  ⚠️ [SL GÜNCELLEME UYARISI]: Bilet #{ticket} -> {err_msg}")
-        return {"success": False, "error": err_msg}
+        return dict(_trade_result(res, 0.0), ticket=ticket)
 
 
 def execute_close_all(cmd: dict) -> dict:
-    """Tüm açık MT5 pozisyonlarını sırayla kapatır."""
-    positions = mt5.positions_get() or []
-    if not positions:
-        print("  ℹ️ Kapatılacak açık MT5 pozisyonu yok.")
-        return {"success": True, "closed_count": 0}
-
-    print(f"\n🚨 [TOPLU KAPATMA BAŞLATILDI]: {len(positions)} açık MT5 pozisyonu kapatılıyor...")
-    closed_count = 0
+    """Kapatma denemesinden sonra broker'daki kalan pozisyonları doğrular."""
+    if cmd.get("origin") != "manual":
+        return {"success": False, "status": "rejected", "error": "Toplu kapatma için manuel komut gerekli"}
+    positions = mt5.positions_get()
+    if positions is None:
+        return {"success": False, "status": "unknown", "error": "İlk pozisyon sorgusu başarısız"}
+    targets = {p.ticket for p in positions}
+    outcomes = {}
     for p in positions:
-        res = execute_close_order({"ticket": p.ticket})
-        if res.get("success"):
-            closed_count += 1
-        time.sleep(0.1)
-
-    print(f"  🏁 [TOPLU KAPATMA TAMAMLANDI]: {closed_count}/{len(positions)} pozisyon kapatıldı.\n")
-    return {"success": True, "closed_count": closed_count}
+        try:
+            outcomes[p.ticket] = execute_close_order({**cmd, "ticket": p.ticket})
+        except Exception as exc:
+            outcomes[p.ticket] = {"success": False, "status": "unknown", "error": str(exc)}
+    remaining = mt5.positions_get()
+    if remaining is None:
+        return {"success": False, "status": "unknown", "error": "Son pozisyon sorgusu başarısız",
+                "target_tickets": sorted(targets), "outcomes": outcomes}
+    remaining_by_ticket = {p.ticket: p.volume for p in remaining}
+    closed_count = len(targets - remaining_by_ticket.keys())
+    return {"success": not remaining_by_ticket,
+            "status": "filled" if not remaining_by_ticket else "partial",
+            "error": "Broker'da açık pozisyon kaldı" if remaining_by_ticket else None,
+            "closed_count": closed_count, "target_tickets": sorted(targets),
+            "remaining_positions": remaining_by_ticket, "outcomes": outcomes}
 
 
 POSITION_PROTECTION_MAP: Dict[int, str] = {}  # ticket -> "BREAKEVEN" | "TRAILING"
@@ -1136,9 +1190,8 @@ def _compute_atr_pips(sym: str, pip_size: float) -> float:
 
 def check_and_apply_dynamic_exits(be_pips: float, trail_pips: float):
     """Her açık MT5 pozisyonu için Breakeven ve Trailing Stop seviyelerini yerel olarak denetler ve uygular."""
-    positions = mt5.positions_get() or []
-    if not positions:
-        POSITION_PROTECTION_MAP.clear()
+    positions = mt5.positions_get()
+    if positions is None:
         return
 
     active_tickets = {p.ticket for p in positions}
@@ -1163,6 +1216,8 @@ def check_and_apply_dynamic_exits(be_pips: float, trail_pips: float):
             POSITION_VELOCITY_HISTORY.pop(old_t, None)
 
     for p in positions:
+        if not _bridge_owned(p):
+            continue
         ticket = p.ticket
         sym = p.symbol
         s_info = mt5.symbol_info(sym)
@@ -1217,7 +1272,8 @@ def check_and_apply_dynamic_exits(be_pips: float, trail_pips: float):
                 if vol_min <= half < float(p.volume):
                     cres = execute_close_partial({"ticket": ticket, "volume": half})
                     closed_half = bool(cres.get("success"))
-                remaining_vol = max(vol_min, round(float(p.volume) - half, 2)) if closed_half else float(p.volume)
+                partial_cfg["confirmed"] = closed_half
+                remaining_vol = max(vol_min, round(float(p.volume) - float(cres.get("filled_volume", half)), 2)) if closed_half else float(p.volume)
                 lock_dpp = max(0.0001, remaining_vol * spec["pip_val"])
                 lock_pips = max(0.5, round(1.0 / lock_dpp, 1))
                 if direction == "BUY":
@@ -1349,7 +1405,9 @@ def check_and_apply_dynamic_exits(be_pips: float, trail_pips: float):
                 _close_vol = max(0.01, min(_close_vol, round(_cur_vol - 0.01, 2)))
                 if 0.01 <= _close_vol < _cur_vol:
                     _ptp_res = execute_close_partial({"ticket": ticket, "volume": _close_vol})
-                    if _ptp_res and _ptp_res.get("success"):
+                    if _ptp_res.get("status") == "unknown":
+                        PARTIAL_TP_MAP[ticket] = {"target_pips": round(1.5 * _sl0_ref, 1), "done": True, "confirmed": False}
+                    if _ptp_res.get("success"):
                         PARTIAL_TP_MAP[ticket] = {"target_pips": round(1.5 * _sl0_ref, 1), "done": True}
                         print(
                             f"  💰 [HİBRİT TP1 · %65 REALİZE]: {sym} #{ticket} "
@@ -1500,7 +1558,8 @@ def check_and_apply_dynamic_exits(be_pips: float, trail_pips: float):
             )
             pos_tp_cancel = (pos_exits or {}).get("tp_cancel_on_trail")
             _hybrid_runner_ready = (
-                bool(PARTIAL_TP_MAP.get(ticket))
+                partial_cfg is True
+                or (isinstance(partial_cfg, dict) and partial_cfg.get("done") and partial_cfg.get("confirmed", True))
                 or (
                     float(getattr(p, "volume", 0.0) or 0.0) < 0.02
                     and _sl0_ref > 0
@@ -1539,6 +1598,85 @@ def check_and_apply_dynamic_exits(be_pips: float, trail_pips: float):
                     print(f"  🛡️ [{label.upper()} KİLİTLENDİ]: Bilet #{ticket} ({sym} {direction}) | Yeni SL: {target_sl} (Kâr: +{pnl_pips:.1f}p)")
 
 
+def _validate_command(cmd: dict, settings: dict) -> dict | None:
+    opening = cmd.get("action") == "OPEN_ORDER"
+    origin = cmd.get("origin")
+    reason = None
+    if opening or cmd.get("account_login") is not None:
+        account = mt5.account_info()
+        if (not account or str(account.login) != str(cmd.get("account_login", ""))
+                or (cmd.get("account_server") and cmd["account_server"] != account.server)):
+            reason = "Emir hesabı geçerli değil"
+    if opening or cmd.get("expires_at") is not None:
+        try:
+            expires_at = float(cmd.get("expires_at"))
+        except (TypeError, ValueError):
+            expires_at = 0.0
+        if not math.isfinite(expires_at) or expires_at <= time.time():
+            reason = "Emir süresi doldu"
+    if opening:
+        if settings.get("positions_valid") is not True:
+            reason = "Pozisyon görüntüsü doğrulanamadı"
+        elif origin not in ("auto", "manual"):
+            reason = "Emir kaynağı geçerli değil"
+        elif not settings.get("generation") or cmd.get("generation") != settings["generation"]:
+            reason = "Otomasyon nesli değişti"
+        elif origin == "auto" and settings.get("auto_trade") is not True:
+            reason = "Otomatik giriş kapalı"
+    if reason:
+        return {"success": False, "status": "rejected", "error": reason}
+    return None
+
+
+def execute_command(cmd: dict, settings: dict) -> dict:
+    """Claim the command durably before the broker call and replay its result."""
+    action = cmd.get("action")
+    command_id = cmd.get("id")
+    handlers = {
+        "OPEN_ORDER": execute_market_order, "CLOSE_ORDER": execute_close_order,
+        "CLOSE_PARTIAL": execute_close_partial, "CLOSE_ALL": execute_close_all,
+        "MODIFY_SLTP": execute_modify_sltp,
+    }
+    if action not in handlers or not isinstance(command_id, str) or not command_id:
+        return {"success": False, "status": "rejected", "error": "Emir kimliği veya türü eksik"}
+    if action == "OPEN_ORDER":
+        try:
+            command_id = str(uuid.UUID(command_id))
+        except ValueError:
+            return {"success": False, "status": "rejected", "error": "Açılış için UUID gerekli"}
+    unknown = {"success": False, "status": "unknown", "error": "Broker sonucu uzlaştırma bekliyor"}
+    connection = None
+    try:
+        COMMAND_JOURNAL.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(COMMAND_JOURNAL)
+        connection.execute("PRAGMA synchronous = FULL")
+        with connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, result TEXT)")
+            claimed = connection.execute(
+                "INSERT OR IGNORE INTO commands (id, result) VALUES (?, NULL)", (command_id,)
+            ).rowcount
+        if not claimed:
+            cached = connection.execute("SELECT result FROM commands WHERE id = ?", (command_id,)).fetchone()
+            return json.loads(cached[0]) if cached and cached[0] is not None else unknown
+
+        try:
+            result = _validate_command(cmd, settings)
+            if result is None:
+                result = (execute_market_order(cmd, settings=settings) if action == "OPEN_ORDER"
+                          else handlers[action](cmd))
+        except Exception as exc:
+            result = dict(unknown, error=f"Emir sonucu belirsiz: {exc}")
+        result.setdefault("status", "filled" if result.get("success") else "rejected")
+        with connection:
+            connection.execute("UPDATE commands SET result = ? WHERE id = ?", (json.dumps(result), command_id))
+        return result
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return dict(unknown, error="Emir günlüğü okunamadı veya yazılamadı")
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 def record_command_result(cmd: dict, res: "dict | None", error: "str | None" = None):
     """Bir emrin sonucunu (başarı/başarısızlık + retcode) sonraki sync'e kuyruklar.
 
@@ -1548,6 +1686,7 @@ def record_command_result(cmd: dict, res: "dict | None", error: "str | None" = N
         ok = bool(res.get("success")) if isinstance(res, dict) else False
         entry = {
             "id": cmd.get("id"),
+            "cmd_id": cmd.get("id"),
             "action": str(cmd.get("action", "")).upper(),
             "symbol": str(cmd.get("symbol", "")).upper(),
             "ticket": cmd.get("ticket"),
@@ -1560,7 +1699,9 @@ def record_command_result(cmd: dict, res: "dict | None", error: "str | None" = N
         # gecikme köprüden; sinyal alanları motorun komutundan aynen yankılanır
         # (backend `_record_slippage` → GET /api/forex/slippage).
         if isinstance(res, dict):
-            for k in ("fill_price", "req_price", "spread_pips_exec", "latency_ms", "exec_ts", "price"):
+            for k in ("ticket", "fill_price", "req_price", "spread_pips_exec", "latency_ms", "exec_ts", "price",
+                      "status", "protected", "filled_volume", "remaining_volume", "broker_order",
+                      "broker_deal", "already_closed", "closed_count", "target_tickets", "remaining_positions", "outcomes"):
                 if res.get(k) is not None:
                     entry[k] = res.get(k)
             if entry.get("ticket") is None and res.get("ticket") is not None:
@@ -1572,6 +1713,7 @@ def record_command_result(cmd: dict, res: "dict | None", error: "str | None" = N
     except Exception as e:  # pragma: no cover - savunmacı
         entry = {
             "id": cmd.get("id") if isinstance(cmd, dict) else None,
+            "cmd_id": cmd.get("id") if isinstance(cmd, dict) else None,
             "action": "UNKNOWN",
             "symbol": "",
             "success": False,
@@ -1583,6 +1725,28 @@ def record_command_result(cmd: dict, res: "dict | None", error: "str | None" = N
         # Backend'e ulaşamayan çok eski sonuçları düşür (yeni olanlar önemli)
         del _COMMAND_RESULTS[:-_COMMAND_RESULT_CAP]
     return entry
+
+
+_POSITIONS_OBSERVED_AT: dict[tuple[str, str], float] = {}
+
+
+def _exit_charges(history):
+    """Allocate entry commission and fees once, prorated to each closing fill."""
+    inventory = {}
+    charges = {}
+    for d in sorted(history, key=lambda row: (row.time_msc, row.ticket)):
+        if d.entry not in (mt5.DEAL_ENTRY_IN, mt5.DEAL_ENTRY_OUT) or not d.position_id:
+            continue
+        volume, cents = inventory.get(d.position_id, (0.0, 0))
+        cost = round((d.commission + getattr(d, "fee", 0.0)) * 100)
+        if d.entry == mt5.DEAL_ENTRY_IN:
+            inventory[d.position_id] = (volume + d.volume, cents + cost)
+            continue
+        # The entry may predate the terminal history window. Never invent a fee.
+        allocated = round(cents * min(1.0, d.volume / volume)) if volume > 0 else 0
+        charges[d.ticket] = (allocated + cost) / 100
+        inventory[d.position_id] = (max(0.0, volume - d.volume), cents - allocated)
+    return charges
 
 
 def sync_with_server(api_base: str):
@@ -1609,7 +1773,11 @@ def sync_with_server(api_base: str):
     trail_threshold = float(CURRENT_SETTINGS.get("trailing_stop_pips", 16.0))
     server_offset = _get_server_utc_offset()
 
-    for p in mt5.positions_get() or []:
+    broker_positions = mt5.positions_get()
+    account_key = (str(acc.server), str(acc.login))
+    if broker_positions is not None:
+        _POSITIONS_OBSERVED_AT[account_key] = time.time()
+    for p in broker_positions or ():
         ticket = p.ticket
         sym = p.symbol
         s_info = mt5.symbol_info(sym)
@@ -1664,6 +1832,7 @@ def sync_with_server(api_base: str):
         pos_open_ts = int(p.time)
         positions.append({
             "ticket": ticket,
+            "magic": getattr(p, "magic", None),
             "symbol": mapped_sym,
             "mt5_symbol": sym,
             "direction": direction,
@@ -1693,6 +1862,7 @@ def sync_with_server(api_base: str):
 
     # Sadece kapanış (OUT) işlemlerini filtrele
     out_deals = [d for d in history if d.entry == mt5.DEAL_ENTRY_OUT]
+    charges = _exit_charges(history)
     # Açılış (IN) işlemlerini pozisyon bazında hızlı erişim için indexle
     in_deals_by_pos = {cand.position_id: cand for cand in history if cand.entry == mt5.DEAL_ENTRY_IN}
     # En son 300 kapanmış işlemi dahil et
@@ -1759,7 +1929,7 @@ def sync_with_server(api_base: str):
             "profit": round(d.profit, 2),
             "pnl_usd": round(d.profit, 2),
             "pnl_pips": pips,
-            "commission": round(d.commission, 2),
+            "commission": charges.get(d.ticket, round(d.commission, 2)),
             "swap": round(d.swap, 2),
             "open_time": open_time_str,
             "exit_time": close_time_str,
@@ -1769,7 +1939,7 @@ def sync_with_server(api_base: str):
             "duration_human": dur_human,
             "exit_reason": reason,
             "exit_reason_title": reason,
-            "outcome": "WIN" if d.profit >= 0 else "LOSS",
+            "outcome": "WIN" if d.profit + charges.get(d.ticket, d.commission) + d.swap >= 0 else "LOSS",
             # Emir açılışında yazılan strateji etiketi ("EAP-M5", "DONCH", "RADAR"...)
             # Broker yorumu 31 kr; backend bunu tam strateji adına çevirir.
             "strategy_tag": strategy_tag,
@@ -1847,8 +2017,11 @@ def sync_with_server(api_base: str):
                 pass
 
     payload = {
+        "protocol_version": 2,
         "account": account_data,
         "positions": positions,
+        "positions_valid": broker_positions is not None,
+        "positions_observed_at": _POSITIONS_OBSERVED_AT.get(account_key),
         "deals": deals,
         "swaps": _swap_catalog(ticks_data.keys()),
         "ticks": ticks_data,
@@ -1904,7 +2077,11 @@ def sync_with_server(api_base: str):
                     _CANDLE_TICK = _CANDLE_PUSH_EVERY - 1
             # Sunucu sonuçları aldı → kuyruğu boşalt (yoksa her turda tekrar gönderilir)
             _COMMAND_RESULTS.clear()
-            return True, data.get("commands", []), data.get("settings", {}), None
+            settings = dict(data.get("settings", {}))
+            settings.update(auto_trade=data.get("auto_trade") is True,
+                            generation=data.get("generation"),
+                            positions_valid=broker_positions is not None)
+            return True, data.get("commands", []), settings, None
     except urllib.error.HTTPError as he:
         return False, [], {}, f"HTTP {he.code}: {he.reason}"
     except Exception as e:
@@ -1966,28 +2143,10 @@ def main():
             for cmd in commands:
                 action = cmd.get("action")
                 print(f"\n⚡ [WEB SİNYALİ ALINDI]: {action} -> {cmd}")
-                res = None
-                try:
-                    if action == "OPEN_ORDER":
-                        res = execute_market_order(cmd)
-                    elif action == "CLOSE_ORDER":
-                        res = execute_close_order(cmd)
-                    elif action == "CLOSE_PARTIAL":
-                        res = execute_close_partial(cmd)
-                    elif action == "CLOSE_ALL":
-                        res = execute_close_all(cmd)
-                    elif action == "MODIFY_SLTP":
-                        res = execute_modify_sltp(cmd)
-                except Exception as cmd_exc:  # pragma: no cover - savunmacı
-                    res = {"success": False, "error": f"emir çalıştırma istisnası: {cmd_exc}"}
-
-                if res and not res.get("success"):
+                res = execute_command(cmd, settings)
+                if not res.get("success"):
                     print(f"  ❌ [İŞLEM İPTAL/HATA]: {res.get('error')}")
-
-                # 2026-10-10 P0-1: sonucu backend'e geri bildir (hayalet pozisyon önleme).
-                # Bilinmeyen bir action için sonuç üretmeyiz (yanlış "başarısız" raporu olmasın).
-                if res is not None or action in ("OPEN_ORDER", "CLOSE_ORDER", "CLOSE_PARTIAL", "CLOSE_ALL", "MODIFY_SLTP"):
-                    record_command_result(cmd, res, None if res is not None else "köprüde işlenmeyen emir")
+                record_command_result(cmd, res)
 
             time.sleep(1.5)
 

@@ -229,30 +229,34 @@ def train(rows: list[dict[str, Any]], *, test_fraction: float = TEST_FRACTION,
                          "(features + shadow_pips dolu satır gerekli)")
         return out
 
-    medians: dict[str, float] = {}
-    for name in NUMERIC_FEATURES:
-        vals = sorted(v for v in (_f((r.get("features") or {}).get(name) if isinstance(r.get("features"), dict) else None)
-                                  for r in clean) if v is not None)
-        medians[name] = vals[len(vals) // 2] if vals else 0.0
-    out["medians"] = medians
-
-    # STRATEJİ ONE-HOT LİSTESİ: eğitim verisinde en sık N strateji. Artifact'a
-    # yazılır; skorlarken AYNI liste kullanılır (vektör kaymasın).
     from collections import Counter
-    strat_counts = Counter(str(r.get("strategy") or "").strip() for r in clean if str(r.get("strategy") or "").strip())
-    strategies = tuple(k for k, _ in strat_counts.most_common(TOP_STRATEGIES_N))
-    out["strategies"] = list(strategies)
+
+    def preprocessing(fit_rows):
+        medians = {}
+        for name in NUMERIC_FEATURES:
+            vals = sorted(
+                v for r in fit_rows if isinstance(r.get("features"), dict)
+                if (v := _f(r["features"].get(name))) is not None
+            )
+            medians[name] = vals[len(vals) // 2] if vals else 0.0
+        counts = Counter(str(r.get("strategy") or "").strip() for r in fit_rows)
+        counts.pop("", None)
+        return medians, tuple(k for k, _ in counts.most_common(TOP_STRATEGIES_N))
+
     y = [1 if float(r.get("shadow_pips")) > 0 else 0 for r in clean]
     cut = int(len(clean) * (1.0 - float(test_fraction)))
     cut = max(1, min(len(clean) - 1, cut))
     ytr = y[:cut]
-    yte = y[cut:]
-    out.update({"n_train": len(ytr), "n_test": len(yte)})
+    out.update({"n_train": len(ytr), "n_test": len(clean) - cut})
     base = sum(ytr) / len(ytr)
-    base_te = sum(yte) / len(yte)
     out["base_rate_train"] = round(base, 4)
-    out["base_rate_test"] = round(base_te, 4)
-    denom_te = base_te * (1 - base_te)
+    if len(set(ytr)) < 2:
+        out["reason"] = "eğitim verisinde tek sonuç sınıfı var"
+        return out
+
+    medians, strategies = preprocessing(clean[:cut])
+    out["medians"] = medians
+    out["strategies"] = list(strategies)
 
     try:
         import numpy as np
@@ -274,126 +278,121 @@ def train(rows: list[dict[str, Any]], *, test_fraction: float = TEST_FRACTION,
                                random_state=0).fit((Xtr - mu) / sd, yv)
         return m, mu, sd
 
-    def _cv_skill(Xtr, C: float, penalty: str) -> Optional[float]:
-        """BLOKLU GENİŞLEYEN PENCERE CV: 3 kat (%50→65, 65→80, 80→100).
+    folds = []
+    for a, b in ((0.50, 0.65), (0.65, 0.80), (0.80, 1.00)):
+        i0, i1 = int(cut * a), int(cut * b)
+        if i1 - i0 >= 50 and i0 >= 100 and len(set(ytr[:i0])) == 2:
+            yv = np.asarray(ytr[i0:i1], dtype=float)
+            rate = float(yv.mean())
+            if 0 < rate < 1:
+                folds.append((i0, i1, yv, rate * (1 - rate), preprocessing(clean[:i0])))
 
-        Tek %25 dilim gürültülüydü: zengin profil 0.020 vs temel 0.018 farkıyla
-        seçilip TEST'te −0.008 aldı. Katların ORTALAMASI daha kararlı.
-        """
-        n_ = len(ytr)
-        skills: list[float] = []
-        for a, b in ((0.50, 0.65), (0.65, 0.80), (0.80, 1.00)):
-            i0, i1 = int(n_ * a), int(n_ * b)
-            if i1 - i0 < 50 or i0 < 100:
-                continue
-            try:
-                m, mu, sd = _fit_std(Xtr[:i0], ytr[:i0], C, penalty)
-                pv = m.predict_proba((Xtr[i0:i1] - mu) / sd)[:, 1]
-                yv = np.asarray(ytr[i0:i1], dtype=float)
-                bv = float(yv.mean())
-                dv = bv * (1 - bv)
-                if dv <= 0:
-                    continue
-                skills.append(1 - float(np.mean((pv - yv) ** 2)) / dv)
-            except Exception:  # noqa: BLE001
-                continue
-        return (sum(skills) / len(skills)) if skills else None
+    def matrix(rows, prep, extras):
+        return np.asarray([_vector(r, *prep, extras) for r in rows], dtype=float)
 
-    # Her profil için matris + aday konfigürasyon karnesi
-    prof = {}
-    for pname, pextras in (("temel", False), ("zengin", True)):
-        Xp = [_vector(r, medians, strategies, pextras) for r in clean]
-        Xp_tr = np.asarray(Xp[:cut], dtype=float)
-        cands = []
-        for penalty in ("l2", "l1"):
-            for C in C_GRID:
-                sk = _cv_skill(Xp_tr, C, penalty)
-                if sk is not None:
-                    cands.append({"C": C, "penalty": penalty, "cv_skill": sk})
-        if not cands:
-            # CV katları kurulamadı (küçük veri): GÜVENLİ VARSAYILAN ile devam et.
-            # Model yine eğitilir ve test metrikleri dürüstçe raporlanır; seçim
-            # iddiası yalnız "cv_skill=None" olarak işaretlenir (uydurma yok).
-            cands = [{"C": 0.3, "penalty": "l2", "cv_skill": None}]
-        bestp = max(cands, key=lambda c: (c["cv_skill"] is not None, c["cv_skill"] or -9))
-        m, mu, sd = _fit_std(Xp_tr, ytr, bestp["C"], bestp["penalty"])
-        Xp_te = np.asarray(Xp[cut:], dtype=float)
-        p_te = m.predict_proba((Xp_te - mu) / sd)[:, 1].tolist()
-        b_te = mp.brier_score(p_te, yte)
-        ic_p_ = _spearman(p_te, [float(v) for v in yte])
-        prof[pname] = {
-            "profile": pname, "n_features": len(feature_names(strategies=strategies, extras=pextras)),
-            "hyperparams": {"C": bestp["C"], "penalty": bestp["penalty"],
-                            "cv_skill": (round(bestp["cv_skill"], 4)
-                                         if bestp.get("cv_skill") is not None else None)},
-            "brier_test": round(b_te, 4),
-            "brier_skill_oos": (round(1 - b_te / denom_te, 4) if denom_te else None),
-            "ic_test": round(ic_p_, 4) if ic_p_ is not None else None,
-            "_cands": cands, "_model": m, "_mean": mu, "_std": sd,
-            "_extras": pextras,
-            "_names": feature_names(strategies=strategies, extras=pextras),
-            "_p_te": p_te,
+    def fold_matrices(extras):
+        return [
+            (matrix(clean[:i0], prep, extras), ytr[:i0],
+             matrix(clean[i0:i1], prep, extras), yv, denom)
+            for i0, i1, yv, denom, prep in folds
+        ]
+
+    def cv_skill(matrices, predict):
+        skills = [
+            1 - float(np.mean((predict(Xtr, yt, Xv) - yv) ** 2)) / denom
+            for Xtr, yt, Xv, yv, denom in matrices
+        ]
+        return sum(skills) / len(skills) if skills else None
+
+    def logistic_predict(Xtr, yt, Xv, C, penalty):
+        model, mean, std = _fit_std(Xtr, yt, C, penalty)
+        return model.predict_proba((Xv - mean) / std)[:, 1]
+
+    profiles = {}
+    matrices_by_profile = {}
+    for profile, extras in (("temel", False), ("zengin", True)):
+        matrices = matrices_by_profile[profile] = fold_matrices(extras)
+        candidates = [
+            (cv_skill(matrices, lambda Xtr, yt, Xv: logistic_predict(Xtr, yt, Xv, C, penalty)), C, penalty)
+            for penalty in ("l2", "l1") for C in C_GRID
+        ] if matrices else []
+        score, C, penalty = max(candidates, key=lambda c: c[0]) if candidates else (None, 0.3, "l2")
+        profiles[profile] = {
+            "profile": profile, "n_features": len(feature_names(strategies=strategies, extras=extras)),
+            "hyperparams": {"C": C, "penalty": penalty, "cv_skill": score},
         }
-    ok = {k: v for k, v in prof.items() if "_model" in v}
-    if not ok:
-        out["reason"] = "hiçbir özellik profili eğitilemedi"
-        return out
 
-    # KAZANAN: en iyi CV skill'ine SELECTION_MARGIN kadar yaklaşanlar arasından
-    # SADE olanı (temel profil → L2 → küçük C). Test kümesine BAKILMAZ.
-    # --- SEÇİM GÜVENİLİRLİĞİ (2026-11-10, koşum 7) ---------------------------
-    # Koşum 7'de CV skill NEGATİF (−0.146) çıkarken test skill +0.037'ydi: erken
-    # dönemde eğitilen model ileriye genellemiyor (rejim kayması). Böyle bir CV
-    # "hangi profil daha iyi" sorusunu CEVAPLAYAMAZ. Ayrıca 446 test satırında
-    # skill gürültüsü σ≈1/√n≈0.047 → 0.037 vs 0.052 AYIRT EDİLEMEZ.
-    # Politika: CV negatifse veya profiller arası fark gürültü bandındaysa
-    # SADE VARSAYILAN (temel + L2 + C=0.3) kullanılır; seçim oynamaz.
-    noise_band = (1.0 / math.sqrt(len(yte))) if yte else None
-    cvs = [v["hyperparams"]["cv_skill"] for v in ok.values() if v["hyperparams"]["cv_skill"] is not None]
-    best_cv = max(cvs) if cvs else None
-    test_skills = {k: v["brier_skill_oos"] for k, v in ok.items()}
+    cvs = {k: v["hyperparams"]["cv_skill"] for k, v in profiles.items()}
+    best_cv = max((value for value in cvs.values() if value is not None), default=None)
+    best_name = "temel"
     sel_note = ""
     if best_cv is None:
         sel_note = "CV kurulamadı (küçük veri) → sade varsayılan"
-        near = list(ok)
     elif best_cv < 0:
-        sel_note = (f"CV skill negatif ({round(best_cv,3)}): dönemler arası KAYMA — profil "
-                    f"karşılaştırması güvenilmez → sade varsayılan (temel)")
-        near = ["temel"] if "temel" in ok else list(ok)
-    else:
-        near = [k for k, v in ok.items()
-                if v["hyperparams"]["cv_skill"] is not None
-                and best_cv - v["hyperparams"]["cv_skill"] <= SELECTION_MARGIN]
-        if len(ok) == 2 and noise_band is not None:
-            d = abs((test_skills.get("zengin") or 0) - (test_skills.get("temel") or 0))
-            if d < noise_band:
-                sel_note = (f"profiller arasında AYRIM YOK (test fark {d:.3f} < gürültü bandı "
-                            f"{noise_band:.3f}) → sade model (temel) kullanılıyor")
-                near = ["temel"] if "temel" in ok else near
-    best_name = sorted(
-        near,
-        key=lambda k: (ok[k]["_extras"], ok[k]["hyperparams"]["penalty"] == "l1",
-                       ok[k]["hyperparams"]["C"]),
-    )[0]
-    best = ok[best_name]
-    extras = best["_extras"]
-    model, mean, std = best["_model"], best["_mean"], best["_std"]
-    names = best["_names"]
-    p_te = best["_p_te"]
-    p_tr = model.predict_proba((np.asarray([_vector(r, medians, strategies, extras) for r in clean[:cut]], dtype=float) - mean) / std)[:, 1].tolist()
+        sel_note = "CV skill negatif → temel profil kullanılıyor"
+        profiles["temel"]["hyperparams"].update(C=0.3, penalty="l2")
+        cvs["temel"] = cv_skill(
+            matrices_by_profile["temel"],
+            lambda Xtr, yt, Xv: logistic_predict(Xtr, yt, Xv, 0.3, "l2"),
+        )
+        profiles["temel"]["hyperparams"]["cv_skill"] = cvs["temel"]
+    elif cvs["temel"] is None or best_cv - cvs["temel"] > SELECTION_MARGIN:
+        best_name = "zengin"
+
+    best = profiles[best_name]
+    extras = best_name == "zengin"
+    names = feature_names(strategies=strategies, extras=extras)
+    Xtr = matrix(clean[:cut], (medians, strategies), extras)
+    model, mean, std = _fit_std(Xtr, ytr, best["hyperparams"]["C"], best["hyperparams"]["penalty"])
+
+    # Alternatif model yalnız eğitim içindeki katlarda ölçülür.
+    try:
+        from sklearn.ensemble import HistGradientBoostingClassifier
+
+        def hgb_predict(Xtr, yt, Xv):
+            model = HistGradientBoostingClassifier(
+                max_iter=200, learning_rate=0.08, max_depth=3, random_state=0,
+            ).fit(Xtr, yt)
+            return model.predict_proba(Xv)[:, 1]
+
+        hgb_cv = cv_skill(matrices_by_profile[best_name], hgb_predict)
+        out["models"] = {
+            "logistic": {"cv_skill": cvs[best_name]},
+            "hist_gradient_boosting": {"cv_skill": hgb_cv},
+        }
+    except Exception as exc:  # noqa: BLE001
+        out["models_note"] = f"hist-GB CV kıyası atlandı: {type(exc).__name__}"
+    out["best_model"] = "logistic"
+
+    # Seçim tamamlandı. Son dönem yalnız seçilen model için bir kez işlenir.
+    yte = y[cut:]
+    Xte = matrix(clean[cut:], (medians, strategies), extras)
+    p_te = model.predict_proba((Xte - mean) / std)[:, 1].tolist()
+    p_tr = model.predict_proba((Xtr - mean) / std)[:, 1].tolist()
     brier_tr = mp.brier_score(p_tr, ytr)
-    brier_te = best["brier_test"]
-    skill = best["brier_skill_oos"]
-    ic = best["ic_test"]
+    brier_te = mp.brier_score(p_te, yte)
+    base_te = sum(yte) / len(yte)
+    out["base_rate_test"] = round(base_te, 4)
+    denom_te = base_te * (1 - base_te)
+    skill = round(1 - brier_te / denom_te, 4) if denom_te else None
+    ic = _spearman(p_te, [float(v) for v in yte])
     ece_te = mp.ece(p_te, yte)
     ic_p = round(ic / math.sqrt(max(1, len(yte))), 4) if ic is not None else None
     iv = mp.hit_rate_interval_wilson(yte, alpha=0.10)
 
-    out["profiles"] = {k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")}
-                       for k, v in prof.items()}
+    best.update(
+        brier_test=round(brier_te, 4), brier_skill_oos=skill,
+        ic_test=round(ic, 4) if ic is not None else None,
+    )
+    if "models" in out:
+        out["models"]["logistic"].update(
+            brier_test=round(brier_te, 4), brier_skill_oos=skill,
+            ece_test=round(ece_te, 4), ic_test=best["ic_test"],
+        )
+    out["profiles"] = profiles
     out["best_profile"] = "zengin" if extras else "temel"
     out["selection_note"] = sel_note or "CV ile seçildi (marj içinde sade tercih)"
-    out["skill_noise_band"] = None if noise_band is None else round(noise_band, 4)
+    out["skill_noise_band"] = None
     if best_cv is not None and best_cv < 0:
         out["regime_shift_warning"] = (
             "Erken dönemde eğitilen model ileriye genellemiyor (CV skill negatif). "
@@ -409,32 +408,6 @@ def train(rows: list[dict[str, Any]], *, test_fraction: float = TEST_FRACTION,
     verdict = ("OOS skill > 0: model test yarısında bilgi taşıyor (kapı için YİNE replay A/B şart)"
                if (skill is not None and skill > 0) else
                "OOS skill <= 0: model test yarısında bilgi TAŞIMIYOR — karar kapısı OLMAMALI")
-
-    # İKİNCİ MODEL KIYASI (PDF: Databricks Big Book 3e s58 → gradient boosting).
-    # Kazanan özellik profilinin matrisiyle eğitilir; kaydedilmez, yalnız kıyas.
-    try:
-        from sklearn.ensemble import HistGradientBoostingClassifier
-        Xb_tr = np.asarray([_vector(r, medians, strategies, extras) for r in clean[:cut]], dtype=float)
-        Xb_te = np.asarray([_vector(r, medians, strategies, extras) for r in clean[cut:]], dtype=float)
-        hgb = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.08,
-                                             max_depth=3, random_state=0).fit(Xb_tr, ytr)
-        hgb_p = hgb.predict_proba(Xb_te)[:, 1].tolist()
-        hgb_brier = mp.brier_score(hgb_p, yte)
-        hgb_skill = round(1 - hgb_brier / denom_te, 4) if denom_te else None
-        hgb_ic = _spearman(hgb_p, [float(v) for v in yte])
-        out["models"] = {
-            "logistic": {"brier_test": round(brier_te, 4), "brier_skill_oos": skill,
-                         "ece_test": round(ece_te, 4),
-                         "ic_test": round(ic, 4) if ic is not None else None},
-            "hist_gradient_boosting": {"brier_test": round(hgb_brier, 4),
-                                       "brier_skill_oos": hgb_skill,
-                                       "ic_test": round(hgb_ic, 4) if hgb_ic is not None else None},
-        }
-        out["best_model"] = max(("logistic", "hist_gradient_boosting"),
-                                key=lambda k: (out["models"][k]["brier_skill_oos"] is not None,
-                                               out["models"][k]["brier_skill_oos"] or -9))
-    except Exception as exc:  # noqa: BLE001
-        out["models_note"] = f"hist-GB kıyası atlandı: {type(exc).__name__}"
 
     out.update({
         "trained": True,
@@ -454,16 +427,6 @@ def train(rows: list[dict[str, Any]], *, test_fraction: float = TEST_FRACTION,
         "trained_at": time.time(),
     })
 
-    # Kalibrasyon: izotonik (eğitim yarısında kurulur, test yarısında ölçülür)
-    try:
-        cal = mp.fit_calibration(p_tr, ytr, min_samples=60)
-        if cal.get("fitted"):
-            cal_te = [mp.apply_calibration(p, cal) for p in p_te]
-            brier_cal = mp.brier_score(cal_te, yte)
-            out["calibrated_brier_test"] = round(brier_cal, 4)
-            out["calibration_improved"] = bool(brier_cal < brier_te)
-    except Exception as exc:  # noqa: BLE001
-        out["calibration_note"] = f"kalibrasyon atlandı: {type(exc).__name__}"
     return out
 
 

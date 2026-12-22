@@ -66,7 +66,7 @@ def test_select_positions_excludes_crypto_gold_and_symbols():
 
 @pytest.fixture
 def state(monkeypatch):
-    st = {"connected": True, "account": {"server": "ICMarkets-Demo"}, "open_positions": [dict(p) for p in POS], "pending_commands": []}
+    st = {"connected": True, "account": {"server": "ICMarkets-Demo", "login": 7}, "open_positions": [dict(p) for p in POS], "pending_commands": []}
     monkeypatch.setattr(fx, "_MT5_STATE", st)
     monkeypatch.setattr(fx, "_log_auto_decision", lambda *a, **k: None)
     monkeypatch.setattr(fx, "_invalidate_status_cache", lambda: None)
@@ -82,7 +82,7 @@ def job(**kw):
 def test_execute_close_queues_only_selected_and_skips_duplicates(state):
     state["pending_commands"].append({"id": "CMD-X", "action": "CLOSE_ORDER", "ticket": 3})
     status, result = sa._execute_close(job(), NOW)
-    assert status == "done" and [c["ticket"] for c in state["pending_commands"] if c["id"].startswith("CMD-SCHED")] == [1]
+    assert status == "done" and [c["ticket"] for c in state["pending_commands"] if c["id"] != "CMD-X"] == [1]
     assert "EURUSD" in result and "BTCUSD" not in result
 
 

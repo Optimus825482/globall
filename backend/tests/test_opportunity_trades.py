@@ -90,18 +90,20 @@ def test_opposing_news_halves_lot_and_stacks_with_level_room():
 def mt5(monkeypatch):
     """Bağlı DEMO hesap + boş pozisyon listesi; komut kuyruğu ve yan etkiler izole."""
     state = {"connected": True, "auto_trade": True, "open_positions": [], "pending_commands": [],
-             "account": {"server": "ICMarketsSC-Demo", "balance": 1000.0}}
+             "account": {"server": "ICMarketsSC-Demo", "login": 42, "balance": 1000.0, "equity": 1000.0}}
     monkeypatch.setattr(fx, "_MT5_STATE", state)
+    monkeypatch.setattr(fx, "_OUTBOX", None)
     monkeypatch.setattr(fx, "_invalidate_status_cache", lambda: None)
     logs = []
     monkeypatch.setattr(fx, "_log_auto_decision", lambda *a, **k: logs.append((a, k)))
     monkeypatch.setattr(fx._AUTO_SETTINGS, "max_open_positions", 20, raising=False)
+    monkeypatch.setattr(fx._AUTO_SETTINGS, "risk_gate_mode", "off")
     state["logs"] = logs
     return state
 
 
 def test_open_scan_position_queues_demo_order_with_strategy(mt5):
-    res = fx.open_scan_position("XAUUSD", "BUY", 60.0, 90.0, 40.0, 3.4, "not")
+    res = asyncio.run(fx.open_scan_position("XAUUSD", "BUY", 60.0, 90.0, 40.0, 3.4, "not"))
     assert res["ok"] and res["lots"] >= 0.01
     cmd = mt5["pending_commands"][0]
     assert cmd["action"] == "OPEN_ORDER" and cmd["symbol"] == "XAUUSD" and cmd["direction"] == "BUY"
@@ -120,20 +122,20 @@ def test_open_scan_position_queues_demo_order_with_strategy(mt5):
 ])
 def test_open_scan_position_refuses_unsafe_states(mt5, mutate, expect):
     mutate(mt5)
-    res = fx.open_scan_position("XAUUSD", "BUY", 60.0, 90.0, 40.0, 3.4, "n")
+    res = asyncio.run(fx.open_scan_position("XAUUSD", "BUY", 60.0, 90.0, 40.0, 3.4, "n"))
     assert not res["ok"] and expect in res["reason"] and not mt5["pending_commands"]
 
 
 def test_open_scan_position_respects_global_position_cap(mt5, monkeypatch):
     monkeypatch.setattr(fx._AUTO_SETTINGS, "max_open_positions", 1, raising=False)
     mt5["open_positions"].append({"symbol": "EURUSD", "direction": "BUY"})
-    res = fx.open_scan_position("GBPUSD", "SELL", 20.0, 30.0, 14.0, 3.0, "n")
+    res = asyncio.run(fx.open_scan_position("GBPUSD", "SELL", 20.0, 30.0, 14.0, 3.0, "n"))
     assert not res["ok"] and "sınırı" in res["reason"]
 
 
 def test_lot_is_capped_by_balance_and_category(mt5):
     mt5["account"]["balance"] = 1000.0
-    res = fx.open_scan_position("EURUSD", "BUY", 10.0, 15.0, 7.0, 3.0, "n")    # dar stop → büyük ham lot
+    res = asyncio.run(fx.open_scan_position("EURUSD", "BUY", 10.0, 15.0, 7.0, 3.0, "n"))    # dar stop → büyük ham lot
     assert res["ok"] and res["lots"] <= 0.25            # 1000$ hesapta FX tavanı (bakiyenin 0.00025'i)
 
 
@@ -153,7 +155,7 @@ def test_strategy_labels_and_deal_inference():
 def _patch_open(monkeypatch, ok=True, reason="x"):
     calls = []
 
-    def fake_open(sym, direction, sl, tp, atr, score, note, lots_mult=1.0):
+    async def fake_open(sym, direction, sl, tp, atr, score, note, lots_mult=1.0):
         calls.append((sym, direction))
         return {"ok": True, "cmd_id": "CMD-1", "lots": 0.02, "risk_usd": 10.0} if ok else {"ok": False, "reason": reason}
 
@@ -380,7 +382,7 @@ def test_bull_trap_guard_uses_real_score_scale_and_agreement():
 def test_open_requested_blocks_opposite_direction_and_opens_matching(monkeypatch):
     seen = {}
 
-    def fake_open(sym, direction, sl, tp, atr, score, note, lots_mult=1.0):
+    async def fake_open(sym, direction, sl, tp, atr, score, note, lots_mult=1.0):
         seen.update(sym=sym, direction=direction)
         return {"ok": True, "lots": 0.01, "risk_usd": 2.0, "cmd_id": "CMD-9"}
 
@@ -642,7 +644,7 @@ def test_kalman_and_hmm_soft_scaling_and_hard_veto(monkeypatch):
 
     recorded_mults = []
 
-    def fake_open(sym, direction, sl, tp, atr, score, note, lots_mult=1.0):
+    async def fake_open(sym, direction, sl, tp, atr, score, note, lots_mult=1.0):
         recorded_mults.append((sym, lots_mult))
         return {"ok": True, "cmd_id": "CMD-1", "lots": round(0.02 * lots_mult, 2), "risk_usd": 10.0}
 

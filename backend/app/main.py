@@ -1271,7 +1271,7 @@ async def forex_auto_paper_start_loop():
     """Forex Otonom Scalper motorunu arka planda başlat."""
     try:
         forex_routes.start_forex_auto_paper()
-        logger.info("[ForexAutoPaper] motor başarıyla başlatıldı.")
+        logger.info("[ForexAutoPaper] hazır, otomatik giriş için kullanıcı onayı bekleniyor.")
     except Exception as exc:
         logger.error("[ForexAutoPaper] motor başlatılamadı: %s", exc)
 

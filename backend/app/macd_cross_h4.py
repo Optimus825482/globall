@@ -129,7 +129,7 @@ async def run_macd_cross_h4_scan() -> List[Dict[str, Any]]:
             ev["symbol"] = sym
             results.append(ev)
             if ev.get("signal") in ("BUY", "SELL"):
-                res = fx.open_scan_position(
+                res = await fx.open_scan_position(
                     sym,
                     ev["signal"],
                     ev["sl_pips"],
