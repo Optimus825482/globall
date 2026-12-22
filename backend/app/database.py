@@ -6705,7 +6705,7 @@ _POSITION_SCHEMA_READY = False
 
 
 def _ensure_position_schema(conn) -> None:
-    """Portföy risk kapısı günlüğü, pozisyon sapma (MAE/MFE) kaydı ve gözetim olayları (idempotent)."""
+    """Pozisyon sapma (MAE/MFE) kaydı ve gözetim olayları (idempotent)."""
     global _POSITION_SCHEMA_READY
     if _POSITION_SCHEMA_READY:
         return

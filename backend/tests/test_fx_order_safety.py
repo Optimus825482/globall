@@ -1,4 +1,4 @@
-"""Forex emir g?venli?i: ayar yaz?m? ba?ar?s?zsa ?nceki ayarlar korunur."""
+"""Forex emir güvenliği: ayar yazımı başarısızsa önceki ayarlar korunur."""
 import asyncio
 
 import pytest

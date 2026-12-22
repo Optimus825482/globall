@@ -10169,7 +10169,7 @@ async def _forex_auto_paper_loop():
                         continue
                     risk_usd = min(risk_usd, round(free_buf * 0.45, 2))
                 elif not weekend_now and curr_utc_hour < 7:
-                    # Asya seansı: 2-pozisyon sınırı kaldırıldı (portföy risk kapısı + max_open_positions geçerli)
+                    # Asya seansı: 2-pozisyon sınırı kaldırıldı (max_open_positions geçerli)
                     risk_usd *= 0.75
                 elif not weekend_now and 7 <= curr_utc_hour < 20 and day_realized_now < -35.0:
                     if cur_open_cnt >= 2:
@@ -12471,7 +12471,7 @@ async def sync_mt5_bridge(req: MT5SyncRequest, request: Request = None):
     # MT5 canlı tick fiyatlarını entegre et
     _new_closed_count = 0
     _fx_ticks_payload: Dict[str, Any] = {}
-    # TAŞIMA KATALOĞU (2026-11-10): köprü `swaps` gönderirse sakla (risk kapısı kullanır).
+    # TAŞIMA KATALOĞU (2026-11-10): köprü `swaps` gönderirse sakla (raporlama kullanır).
     _swaps_in = getattr(req, "swaps", None)
     if isinstance(_swaps_in, dict):
         _MT5_STATE["swaps"] = {str(k).upper(): v for k, v in _swaps_in.items() if isinstance(v, dict)}
@@ -13043,7 +13043,7 @@ async def get_forex_diagnostics_today_audit(
 
 @router.get("/diagnostics/scans")
 async def get_forex_diagnostics_scans(limit: int = 100):
-    """Fırsat taraması, radar önbelleği, EV Kalkanı ve risk kapısı kayıtları."""
+    """Fırsat taraması, radar önbelleği ve EV Kalkanı kayıtları."""
     from app import forex_diagnostics
     import sys
     return forex_diagnostics.build_scans_report(sys.modules[__name__], limit=limit)

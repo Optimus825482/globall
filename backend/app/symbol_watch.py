@@ -3,7 +3,7 @@
 Kullanıcı sohbette "takibi durdur" yazarak ya da "Zamanlanmış işler" şeridindeki Durdur düğmesiyle takibi bitirir.
 
 Güvenceler
-  - Fırsat taramasıyla AYNI kapılar (TradingView uyumu, teknik puan ≥ 2,5, haber, seviye/lot küçültme, portföy risk kapısı, lot bütçesi,
+  - Fırsat taramasıyla AYNI kapılar (TradingView uyumu, teknik puan ≥ 2,0, haber, seviye/lot küçültme, lot bütçesi,
     yalnız DEMO, açık pozisyon/soğuma): gözetimsiz çalıştığı için gevşetilmiş "açık komut" eşiği KULLANILMAZ.
   - Takip başına en çok `MAX_OPENS` işlem ve `MAX_HOURS` süre; aynı anda en çok `MAX_WATCHES` takip.
   - Kurulum/durdurma yalnız yönetici (sohbet kapısı); işler veritabanında durur, yeniden başlatmada devam eder.

@@ -339,7 +339,7 @@ async def open_requested(analysis: Dict[str, Any], direction: str, calendar: Opt
     """Kullanıcının sohbette açıkça istediği işlemi aynı kapılardan (daha düşük puan eşiğiyle) DEMO hesaba yazar.
 
     Kapılar: teknik yön istenen yönle AYNI olmalı (aksi halde açılmaz), MT5 fiyatı, yaklaşan yüksek etkili veri, haber çelişkisi
-    (lot küçülür), seviye boşluğu (lot küçülür), portföy risk kapısı, lot/risk bütçesi, açık pozisyon/DEMO denetimi. Soğuma yoktur.
+    (lot küçülür), seviye boşluğu (lot küçülür), lot/risk bütçesi, açık pozisyon/DEMO denetimi. Soğuma yoktur.
     """
     from app.routers import forex as fx
     sym = str(analysis.get("symbol") or "")
@@ -359,7 +359,7 @@ async def open_requested(analysis: Dict[str, Any], direction: str, calendar: Opt
 
 async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str, Any],
                          opened: List[Dict[str, Any]], skipped: List[Dict[str, Any]]) -> None:
-    """Kapılardan geçmiş planı portföy risk kapısı + lot hesabıyla DEMO hesaba yazar (opened/skipped listelerine ekler)."""
+    """Kapılardan geçmiş planı lot hesabıyla DEMO hesaba yazar (opened/skipped listelerine ekler)."""
     # 1) Spread / ATR ve Spread / SL Maliyet Kapısı
     try:
         spread_pips = float((getattr(fx, "_LIVE_SPREAD_PIPS", {}) or {}).get(sym) or 0.0)

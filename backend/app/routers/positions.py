@@ -1,4 +1,4 @@
-"""Pozisyon g?zetimi, excursion, refleksiyon ve LLM inceleme u?lar?."""
+"""Pozisyon gözetimi, excursion, refleksiyon ve LLM inceleme uçları."""
 from __future__ import annotations
 
 import time

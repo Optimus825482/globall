@@ -708,7 +708,7 @@ async def get_ml_calibration_csv(days: float = 0.0):
 # GÖLGE MODLAR (2026-11-09)
 #
 # Sistemde kararı DEĞİŞTİRMEDEN ölçüm yapan 5 mekanizma var (LLM karar gölgesi,
-# ML kalibrasyonu, geometri, portföy risk kapısı, kanıt kapısı). Kullanıcı bunları
+# ML kalibrasyonu, geometri, Forex ML skoru, kanıt kapısı). Kullanıcı bunları
 # tek ekranda görmek istedi: hangisi kaç örnek topladı, hangisi karar eşiğine
 # yaklaştı. Mantık `app/shadow_report.py` (okuma; hiçbir ayarı değiştirmez).
 # ---------------------------------------------------------------------------
