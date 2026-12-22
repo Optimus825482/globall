@@ -1369,6 +1369,7 @@ def apply_regime_adaptive_filter(
     bars_loader=None,
     policy_name: str = "v1",
     vol_ratio: float = 0.0,
+    s3_btc_budget_pct: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]]]:
     """RADAR/S3 adaylarını piyasa rejimine göre süzer (saf koordinasyon; karar motorda).
 
@@ -1404,7 +1405,12 @@ def apply_regime_adaptive_filter(
                 }
         info = features_by_symbol[sym]
         item["regime"] = str(info.get("regime") or market_regime.REGIME_UNKNOWN)
-        decision = market_regime.adaptive_decision(src, item["regime"], policy_name=policy_name)
+        decision = market_regime.adaptive_decision(
+            src, item["regime"], policy_name=policy_name, symbol=sym,
+            trend_side=info.get("trend_side"), action=item.get("action"),
+            score=item.get("technical_score", item.get("score")),
+            s3_btc_budget_pct=s3_btc_budget_pct,
+        )
         item["regime_decision"] = decision
         if not decision.get("allow", True):
             blocked.append((item, decision, info))
@@ -2772,6 +2778,27 @@ def _s3_st_dir_series(bars: List[Dict[str, Any]], period: int = 10, mult: float 
                 direction = -1
         out[i] = direction
     return out
+
+
+def s3_st_flip_exit_allowed(pnl_pips: float, entry_atr_pips: float, min_atr: float) -> bool:
+    """S3 5m ST-flip (MOMFLIP) çıkış kapısı — replay `--st-flip-min-atr` karşılığı.
+
+    Kural: çıkış yalnız `pnl_pips >= min_atr * entry_atr_pips` ise uygulanır.
+    `min_atr <= 0` (kapalı/varsayılan) veya `entry_atr_pips <= 0` (eksik veri)
+    ise fail-open → çıkış izinli, mevcut davranış korunur.
+    """
+    if min_atr <= 0:
+        return True
+    if entry_atr_pips <= 0:
+        return True
+    return pnl_pips >= min_atr * entry_atr_pips
+
+
+def s3_confirmed_atr_gate(pnl_pips: float, entry_atr_pips: float, min_atr: float) -> bool:
+    """Use only a valid, frozen entry ATR for the completed-bar exit."""
+    return (math.isfinite(pnl_pips) and math.isfinite(entry_atr_pips)
+            and math.isfinite(min_atr) and min_atr > 0 and entry_atr_pips > 0
+            and pnl_pips >= min_atr * entry_atr_pips)
 
 
 def s3_pullback_entry(
@@ -4753,6 +4780,26 @@ def _s3_bars_for(sym: str, interval: str, limit: int = 260) -> Optional[List[Dic
     return bars[-limit:]
 
 
+def _s3_completed_exit_direction(
+    sym: str, tick: Dict[str, Any], now: float,
+    directions: Dict[str, int],
+) -> Tuple[int, int]:
+    """Read the newly closed M5 with a quote from the following bucket."""
+    current_bucket = int(now // 300) * 300
+    bar_open = current_bucket - 300
+    quote_ts = float(tick.get("updated_at") or 0.0)
+    if not (tick.get("source") == "mt5_tick" and tick.get("spread_known")
+            and current_bucket <= quote_ts <= now and now - quote_ts <= 15.0):
+        return bar_open, 0
+    if sym not in directions:
+        bars = _s3_bars_for(sym, "5m")
+        if not bars or len(bars) < 215 or int(bars[-1]["time"]) != bar_open:
+            directions[sym] = 0
+        else:
+            directions[sym] = _s3_st_dir_series(bars, 10, 3.0)[-1]
+    return bar_open, directions[sym]
+
+
 def _s3_resample_15m(bars5: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """5m barları 15m'e birleştirir (replay 15m cache'i ile aynı paradigma:
     3×5m → open ilk, high max, low min, close son)."""
@@ -5665,6 +5712,7 @@ async def get_forex_radar(use_cache: bool = True):
             "bid": t["bid"],
             "ask": t["ask"],
             "spread_pips": spread,
+            "technical_score": t.get("score"),  # Before news, quant and macro adjustments, as in replay.
             "score": score,
             "trend": trend,
             "action": action,
@@ -6186,8 +6234,8 @@ class ForexAutoPaperSettings(BaseModel):
     adx_filter_enabled: bool = Field(True, description="ADX trend gücü / testere kalkanı: ADX < 20.0 olduğunda testere/yatay rejimde işlem açılmaz. Canlı varsayılan AÇIK (2026-10-17: 588 testere işlemini ve -$394 zararı engeller).")
     adx_min: float = Field(20.0, ge=0.0, le=50.0, description="ADX minimum trend gücü eşiği (Varsayılan 20.0: Testere/Choppy filtresi)")
     supertrend_filter_enabled: bool = Field(True, description="SuperTrend yön teyidi: giriş yalnızca SuperTrend yönüyle aynı tarafta açılır")
-    regime_adaptive_enabled: bool = Field(True, description="Piyasa rejimi adaptif yönetimi (2026-12-22): RADAR ve S3 adaylarını kapanmış 5m mumlardan hesaplanan TREND/RANGE/HIGH_VOL rejimine göre süzer. 2026-12-22 kullanıcı talimatıyla DEMO hesapta etkinleştirildi: yalnızca S3 kolları ATR(14)/ATR(100) >= 1.8 olan HIGH_VOL rejiminde kapatılır (s3_highvol). Kanıt: reports/fx_regime/README.md, reports/fx_regime_long/README.md, reports/fx_regime_narrow_s3/README.md")
-    regime_policy: str = Field("s3_highvol", pattern="^(v1|highvol_only|s3_highvol)$", description="Adaptif rejim politikası: v1 (RADAR yalnız TREND; S3 TREND+RANGE; HIGH_VOL'da ikisi de kapalı), highvol_only (yalnız HIGH_VOL'da ikisi de kapalı) veya s3_highvol (yalnız S3 kolları HIGH_VOL'da kapalı; RADAR'a dokunmaz). Yalnız regime_adaptive_enabled=True iken etkilidir.")
+    regime_adaptive_enabled: bool = Field(True, description="Piyasa rejimi adaptif yönetimi (2026-12-22): RADAR ve S3 adaylarını kapanmış 5m mumlardan hesaplanan TREND/RANGE/HIGH_VOL rejimine göre süzer. 2026-12-22 kullanıcı talimatıyla DEMO hesapta etkinleştirildi: yalnızca S3 kolları ATR(14)/ATR(100) >= 1.8 olan HIGH_VOL rejiminde kapatılır (s3_highvol). Kanıt: reports/fx_regime/README.md, reports/fx_regime_long/README.md, reports/fx_regime_narrow_s3/README.md. 2026-12-23: demo politikası symbol_adaptive + S3 BTC bütçesi %100 (kullanıcı onayı).")
+    regime_policy: str = Field("symbol_adaptive", pattern="^(v1|highvol_only|s3_highvol|directional|directional_range80|symbol_adaptive)$", description="symbol_adaptive S3 ve RADAR için sembole özgü eşikler ve yarım BTC risk bütçesi uygular (S3 BTC bütçesi s3_btc_budget_pct ile ayarlanır). 2026-12-23 kullanıcı onayıyla demo varsayılanı symbol_adaptive (S3+RADAR sembol filtreleri; BTC bütçesi s3_btc_budget_pct). Eski davranış için s3_highvol. directional yalnız EMA yönündeki trend RADAR sinyallerini, directional_range80 ayrıca yatayda skor ≥80 sinyallerini geçirir. İkisi de yüksek oynaklıkta RADAR ve S3 girişlerini durdurur. Diğer politikalar: v1 (RADAR yalnız TREND; S3 TREND+RANGE; HIGH_VOL'da ikisi de kapalı), highvol_only (yalnız HIGH_VOL'da ikisi de kapalı) veya s3_highvol (yalnız S3 kolları HIGH_VOL'da kapalı; RADAR'a dokunmaz). Yalnız regime_adaptive_enabled=True iken etkilidir.")
     regime_vol_ratio: float = Field(1.8, ge=1.0, le=5.0, description="HIGH_VOL eşiği: ATR(14)/ATR(100) oranı bu değerin üzerindeyse yüksek oynaklık sayılır. Demo etkin değeri 1.8 (rapor: reports/fx_regime_narrow_s3/README.md); daha geniş filtre 1.5.")
     auto_start_engine: bool = Field(True, description="Demo/paper: uygulama başladığında (deploy/restart sonrası) Otonom Forex Scalper döngüsünü otomatik başlat. 2026-12-22 kullanıcı talebiyle demo hesapta açık; False yapılırsa eski 'restart sonrası manuel toggle' davranışına döner.")
     ev_guard_enabled: bool = Field(True, description="Sembol EV kalkanı: zaman penceresinde sermaye yakan semboller otomatik dinlenmeye alınır")
@@ -6419,6 +6467,27 @@ class ForexAutoPaperSettings(BaseModel):
     s3_sl_atr: float = Field(1.5, ge=0.5, le=5.0, description="S3: SL (× ATR(14)) — replay spec")
     s3_tp_atr_15m: float = Field(2.0, ge=0.0, le=6.0, description="S3 15m kol: TP (× ATR(14)); 5m kolu TP'sizdir (ST-flip + BE/trailing)")
     s3_max_per_day: int = Field(0, ge=0, le=20, description="S3: sembol+TF+yön başına günde azami giriş (0 = sınırsız)")
+    s3_st_flip_min_atr: float = Field(
+        1.0, ge=0.0, le=3.0,
+        description=(
+            "S3 5m ST-flip (MOMFLIP) çıkışı yalnız pnl_pips >= bu kat × giriş ATR ise uygulanır "
+            "(0 = kapalı). Pozitif eşik, yeni kapanmış M5 mumunda koruma "
+            "kontrollerinden sonra gerçek bid/ask ve dondurulmuş sinyal ATR'siyle değerlendirilir. "
+            "2026-12-23 kullanıcı onayıyla 1.0 (4 ay replay: Δ baz +375,63 / stres +309,91 USD; "
+            "iki yarı pozitif; kanıt reports/fx_roadmap/stflip_atr/README.md). 0 = kapalı."
+        ),
+    )
+    s3_btc_budget_pct: float = Field(
+        100.0, ge=0.0, le=100.0,
+        description=(
+            "symbol_adaptive politikasında S3 5m kolu BTCUSD risk bütçe yüzdesi "
+            "(bakiye riskinin %'si; 100 = tam bütçe). RADAR her zaman %50 kalır "
+            "(btc_grid: RADAR %100 stres −274,49 USD → önerilmedi). "
+            "2026-12-23 kullanıcı onayıyla 100: S3 %100 4 ay replay baz +741,11 / stres +608,25 USD "
+            "(Eyl–Eki 228,76/48,90; Kas–Ara 512,35/559,35). Kanıt: reports/fx_roadmap/btc_grid/README.md. "
+            "Geri alma: 50."
+        ),
+    )
     fvg_pullback_enabled: bool = Field(False, description="FVG Imbalance Pullback motoru (Canli raporda -954 USD zarar urettigi icin kapatildi)")
     fvg_symbols: List[str] = Field(
         default_factory=lambda: list(CANLI_FVG_SYMBOLS),
@@ -7828,6 +7897,7 @@ async def _forex_auto_paper_loop():
     """Arka plan otonom forex scalper izleme ve işlem açma döngüsü."""
     global _LAST_SESSION_BLOCK_LOG_TIME, _LAST_SCAN_PULSE_TIME, _LAST_GOLD_EXIT_TIME, _LAST_BTC_EXIT_TIME, _LAST_BLOCKED_HOUR_LOG_TIME
     last_loop_error_log_ts = 0.0
+    s3_broker_checked_bars: Dict[int, int] = {}
     logger.info("Forex Otonom Scalper Döngüsü Başlatıldı.")
     _AUTO_STATE["last_status"] = "Çalışıyor (Canlı Piyasa Taranıyor)"
 
@@ -7848,6 +7918,8 @@ async def _forex_auto_paper_loop():
             # 1. AÇIK POZİSYONLARI GÜNCELLE & SL/TP/TRAILING/BE DENETLE
             # ---------------------------------------------------------------
             positions_to_close = []
+            s3_min_atr = float(_AUTO_SETTINGS.s3_st_flip_min_atr)
+            s3_completed_dirs: Dict[str, int] = {}
             async with _AUTO_PAPER_LOCK:
                 for pos in _AUTO_STATE["open_positions"]:
                     sym = pos["symbol"]
@@ -7899,19 +7971,25 @@ async def _forex_auto_paper_loop():
                     # (a-) S3 5m kol ST-flip çıkışı: stratejinin kendi yön motoru (ST 10,3)
                     # tersine döndüyse pozisyon tutulmaz (replay --st-flip-exit kanıtı).
                     # MT5 biletli pozisyonda da CLOSE_ORDER komutu kuyruğa girer.
-                    if str(pos.get("entry_source", "")) == "s3_5m" and _AUTO_SETTINGS.s3_enabled:
+                    is_s3_m5 = pos.get("entry_source") == "s3_5m" and _AUTO_SETTINGS.s3_enabled
+                    if is_s3_m5 and s3_min_atr == 0:
                         _s3_flip_tech = _S3_STATE.get(f"{sym}|5m")
                         if _s3_flip_tech:
                             _s3_st = int(_s3_flip_tech.get("st_dir", 0))
                             if _s3_st != 0 and ((direction == "BUY" and _s3_st < 0) or (direction == "SELL" and _s3_st > 0)):
-                                positions_to_close.append((pos["id"], "S3_ST_FLIP", cur_p))
-                                _log_auto_decision(
-                                    "EXIT",
-                                    f"🧭 [{pos.get('display', sym)}] {S3_PULLBACK_LABEL} ST-flip çıkışı: SuperTrend yönü tersine döndü "
-                                    f"({'BOĞA' if _s3_st > 0 else 'AYI'}) — pozisyon kapatılıyor.",
-                                    symbol=sym,
-                                )
-                                continue
+                                if s3_st_flip_exit_allowed(
+                                    pnl_pips,
+                                    float(pos.get("entry_atr_pips") or 0.0),
+                                    float(_AUTO_SETTINGS.s3_st_flip_min_atr),
+                                ):
+                                    positions_to_close.append((pos["id"], "S3_ST_FLIP", cur_p))
+                                    _log_auto_decision(
+                                        "EXIT",
+                                        f"🧭 [{pos.get('display', sym)}] {S3_PULLBACK_LABEL} ST-flip çıkışı: SuperTrend yönü tersine döndü "
+                                        f"({'BOĞA' if _s3_st > 0 else 'AYI'}) — pozisyon kapatılıyor.",
+                                        symbol=sym,
+                                    )
+                                    continue
 
                     # (a0) KISMİ KÂR ALMA (Partial TP): İlk hedefte lot'un yarısı
                     # kapatılır; kalan pozisyonda SL başabaş üstü net kâra kilitlenir.
@@ -8119,7 +8197,28 @@ async def _forex_auto_paper_loop():
                             (now_ts - float(pos.get("opened_at_ts", now_ts) or now_ts)) >= \
                             int(pos.get("hold_minutes", 0) or 0) * 60.0:
                         positions_to_close.append((pos["id"], "EOD_TIME", cur_p))
+                    elif is_s3_m5 and s3_min_atr > 0:
+                        bar_open, st_dir = _s3_completed_exit_direction(sym, t, now_ts, s3_completed_dirs)
+                        open_ts = float(pos.get("opened_at_ts") or 0.0)
+                        if st_dir and 0 < open_ts < bar_open + 300 and pos.get("s3_checked_bar") != bar_open:
+                            pos["s3_checked_bar"] = bar_open
+                            if ((direction == "BUY" and st_dir < 0) or (direction == "SELL" and st_dir > 0)) and s3_confirmed_atr_gate(
+                                pnl_pips, float(pos.get("s3_signal_atr_pips") or 0.0), s3_min_atr,
+                            ):
+                                positions_to_close.append((pos["id"], "S3_ST_FLIP", cur_p))
+                                _log_auto_decision(
+                                    "EXIT", f"[{pos.get('display', sym)}] S3 M5 ST-flip çıkışı.",
+                                    symbol=sym,
+                                )
 
+            s3_paper_tickets = {
+                pos.get("mt5_ticket") for pos in _AUTO_STATE["open_positions"]
+                if pos.get("entry_source") == "s3_5m" and pos.get("mt5_ticket")
+            } if s3_min_atr > 0 else set()
+            s3_broker_checked_bars = {
+                ticket: bar for ticket, bar in s3_broker_checked_bars.items()
+                if bar >= int(now_ts // 300) * 300 - 300
+            }
             # Pozisyonları kapat
             for pid, rsn, p_exit in positions_to_close:
                 await _close_position_internal(pid, rsn, p_exit)
@@ -8197,11 +8296,34 @@ async def _forex_auto_paper_loop():
                     )
                     if already_closing:
                         continue
-                    _s3_m_tech = _S3_STATE.get(f"{m_sym}|5m")
-                    if not _s3_m_tech:
-                        continue
-                    _s3_m_st = int(_s3_m_tech.get("st_dir", 0))
                     m_dir = str(mpos.get("direction", "")).upper()
+                    if s3_min_atr > 0:
+                        if m_t in s3_paper_tickets:
+                            continue
+                        tick = ticks.get(m_sym, {})
+                        bar_open, _s3_m_st = _s3_completed_exit_direction(m_sym, tick, now_ts, s3_completed_dirs)
+                        # The bridge's raw position time can be hours ahead of UTC M5 candles.
+                        open_ts = float(mpos.get("open_ts_utc", mpos.get("open_ts")) or 0.0)
+                        if not _s3_m_st or not 0 < open_ts < bar_open + 300 or s3_broker_checked_bars.get(m_t) == bar_open:
+                            continue
+                        s3_broker_checked_bars[m_t] = bar_open
+                        quote = float(tick["bid"] if m_dir == "BUY" else tick["ask"])
+                        entry = float(mpos.get("entry_price") or 0.0)
+                        pip_size = float(tick.get("pip_size") or 0.0)
+                        sl = float(mpos.get("sl_price") or 0.0)
+                        tp = float(mpos.get("tp_price") or 0.0)
+                        stop_hit = sl > 0 and (quote <= sl if m_dir == "BUY" else quote >= sl)
+                        target_hit = tp > 0 and (quote >= tp if m_dir == "BUY" else quote <= tp)
+                        if stop_hit or target_hit or min(quote, entry, pip_size) <= 0:
+                            continue
+                        m_pnl = (quote - entry) / pip_size if m_dir == "BUY" else (entry - quote) / pip_size
+                        if not s3_confirmed_atr_gate(m_pnl, float(mpos.get("s3_signal_atr_pips") or 0.0), s3_min_atr):
+                            continue
+                    else:
+                        _s3_m_tech = _S3_STATE.get(f"{m_sym}|5m")
+                        if not _s3_m_tech:
+                            continue
+                        _s3_m_st = int(_s3_m_tech.get("st_dir", 0))
                     if _s3_m_st != 0 and ((m_dir == "BUY" and _s3_m_st < 0) or (m_dir == "SELL" and _s3_m_st > 0)):
                         _enqueue_mt5({
                             "id": f"CMD-CLOSE-{m_t}-S3FLIP",
@@ -8590,6 +8712,7 @@ async def _forex_auto_paper_loop():
                                 "entry_source": _s_src,
                                 "strategy": S3_PULLBACK_STRATEGY,
                                 "s3_tf": _s_tf,
+                                "s3_signal_atr_pips": float(_s_tech["atr"]) / _s_pip if _s_pip > 0 else 0.0,
                                 "signal_bar_time": _s_bar,
                                 "signal_bar_confirmed": True,
                                 "_arm_quota": {
@@ -9233,6 +9356,7 @@ async def _forex_auto_paper_loop():
                 candidates, _regime_blocked = apply_regime_adaptive_filter(
                     candidates, policy_name=str(_AUTO_SETTINGS.regime_policy or "v1"),
                     vol_ratio=float(_AUTO_SETTINGS.regime_vol_ratio or 0.0),
+                    s3_btc_budget_pct=float(_AUTO_SETTINGS.s3_btc_budget_pct),
                 )
                 for _rb_c, _rb_d, _rb_i in _regime_blocked:
                     _rb_sym = str(_rb_c.get("symbol", "")).upper()
@@ -9246,7 +9370,7 @@ async def _forex_auto_paper_loop():
                             f"Piyasa rejimi {_mr.format_regime_turkish(_rb_d.get('regime'))} "
                             f"(ADX {float((_rb_i or {}).get('adx') or 0.0):.1f}, ATR oranı "
                             f"{float((_rb_i or {}).get('vol_ratio') or 0.0):.2f}) — "
-                            f"{_rb_d.get('arm')} bu rejimde kapalı. Giriş engellendi.",
+                            f"{_rb_d.get('arm')} giriş engeli ({_rb_d.get('reason')}).",
                             symbol=_rb_sym,
                             strategy=strategy_name_for(_rb_src),
                             strategy_label=strategy_display_label(_rb_src),
@@ -10286,6 +10410,9 @@ async def _forex_auto_paper_loop():
                 # Komisyon ($7/lot) ve spread tamponlu efektif risk paydası
                 comm_per_lot = 7.0 if (len(sym) == 6 and sym[:3].isalpha() and sym[3:].isalpha()) else 0.0
                 effective_risk_denom = max(1.0, (sl_pips * pip_val) + comm_per_lot)
+                _btc_cap = (cand.get("regime_decision") or {}).get("btc_budget_factor")
+                if sym == "BTCUSD" and _btc_cap is not None:
+                    risk_usd = min(risk_usd, active_bal * sym_risk_pct / 100.0) * _btc_cap
                 raw_calc_lots = round(risk_usd / effective_risk_denom, 2)
 
                 # Dinamik Lot & Risk Hesaplama (Modalda belirlenen risk yüzdesine göre)
@@ -10363,6 +10490,10 @@ async def _forex_auto_paper_loop():
                             risk_skip = False
                     else:
                         risk_skip = False  # eski davranış (aşırı lot korunur)
+                if sym == "BTCUSD" and _btc_cap is not None:
+                    from app.market_regime import cap_btc_lots
+                    mt5_lots = cap_btc_lots(mt5_lots, sl_pips, pip_val, risk_usd)
+                    risk_skip = risk_skip or mt5_lots <= 0
                 if risk_skip:
                     if now_ts - _LAST_CANDIDATE_LOG_TIME.get(f"{sym}_risk", 0) > 30.0:
                         _LAST_CANDIDATE_LOG_TIME[f"{sym}_risk"] = now_ts
@@ -10534,6 +10665,7 @@ async def _forex_auto_paper_loop():
                         # hesaplaması için işlemle birlikte taşınır (replay paritesi:
                         # trailing girişte dondurulmuş ATR kullanır).
                         "entry_atr_pips": round(float(atr_pips), 1),
+                        "s3_signal_atr_pips": float(cand.get("s3_signal_atr_pips") or 0.0),
                         "be_lock_ratio": _AUTO_SETTINGS.gold_be_lock_ratio if is_gold else 0.40,
                         "partial_pips": first_target_pips,
                         # Strateji etiketi MT5 emrine gömülür (kapanan deal `comment`'iyle geri
@@ -10603,6 +10735,7 @@ async def _forex_auto_paper_loop():
                         # kullanıyordu → ATR sıçrayınca trailing mesafesi işlem ortasında
                         # genişleyip kazanılan pip geri veriliyordu. 2026-10-13.
                         "entry_atr_pips": round(float(atr_pips), 1),
+                        "s3_signal_atr_pips": float(cand.get("s3_signal_atr_pips") or 0.0),
                         "opened_at_ts": now_ts,
                         "open_time": datetime.datetime.fromtimestamp(now_ts, TZ_UTC3).strftime("%H:%M:%S UTC+3"),
                         "pnl_usd": 0.0,
@@ -10786,6 +10919,8 @@ async def get_gate_snapshot(symbol: str):
         "enabled": bool(_AUTO_SETTINGS.regime_adaptive_enabled),
         "policy": str(_AUTO_SETTINGS.regime_policy or "v1"),
         "vol_ratio_high": float(_AUTO_SETTINGS.regime_vol_ratio or 0.0),
+        "s3_btc_budget_pct": float(_AUTO_SETTINGS.s3_btc_budget_pct),
+        "s3_st_flip_min_atr": float(_AUTO_SETTINGS.s3_st_flip_min_atr),
     }
     if _AUTO_SETTINGS.regime_adaptive_enabled:
         try:

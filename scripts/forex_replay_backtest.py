@@ -262,6 +262,9 @@ TUN_BE_PIP_FIXED_GOLD = 0.0 # >0: BE tetiği+tabanı lot-bağımsız sabit pip (
 # amaç skorun karşı eşiğe ulaşmasını beklemeden momentum kırılmasında çıkmak.
 TUN_ST_FLIP_EXIT = False    # SuperTrend(5M) yönü pozisyona karşı dönünce bar kapanışında kapat
 TUN_ST_FLIP_MIN_PNL = 0.0   # >0: MOMFLIP yalnız pnl(pip) >= eşikken (kâr koruma; 0 = zararda da erken kes)
+TUN_FLIP_QUOTE = False
+TUN_ST_FLIP_MIN_ATR = 0.0   # >0: MOMFLIP yalnız kâr giriş ATR'sinin bu katını aşarken (× entry ATR; 0 = kapalı)
+TUN_S3_BTC_BUDGET_PCT = 50.0  # symbol_adaptive: S3 BTCUSD bütçe yüzdesi (canlı s3_btc_budget_pct; 50 = önceki davranış)
 TUN_EMA_FLIP_EXIT = False   # EMA9/EMA21 çaprazı pozisyona karşı + kapanış EMA21 ötesinde → kapat
 ST_EXIT_PERIOD = 10         # çıkış SuperTrend'i parametreleri (canlı sinyal ST ile aynı 10/3.0)
 ST_EXIT_MULT = 3.0
@@ -309,7 +312,7 @@ def _regime_info(sym: str, bars: List[Tuple], ci: int) -> Dict[str, Any]:
         return hit
     try:
         from backend.app import market_regime
-        closed = bars[:ci][-market_regime.LOOKBACK:]
+        closed = bars[max(0, ci - market_regime.LOOKBACK):ci]
         kwargs = {}
         if TUN_REGIME_VOL_RATIO > 0:
             kwargs["vol_ratio_high"] = float(TUN_REGIME_VOL_RATIO)
@@ -2011,6 +2014,7 @@ class SimPos:
     partial_realized_usd: float = 0.0
     trail_active: bool = False
     entry_atr_pips: float = 0.0
+    s3_signal_atr_pips: float = 0.0
     mfe_pips: float = 0.0
     sl0_pips: float = 0.0        # girişteki SL genişliği (pip) — BE R-tabanı için
     slip_pips: float = 0.0       # --slip-pips: her bacakta aleyhe kayma (pip) — maliyet stresi
@@ -2145,6 +2149,9 @@ def open_position(cand: Dict, sl_pips: float, tp_pips: float, partial_pips: floa
     risk_usd = BALANCE * (forex.get_symbol_risk_pct(sym) / 100.0) * risk_mult
     if cand.get("max_risk_usd") is not None and float(cand["max_risk_usd"]) > 0:
         risk_usd = min(risk_usd, float(cand["max_risk_usd"]))
+    btc_cap = sym == "BTCUSD" and cand.get("btc_budget_factor") is not None
+    if btc_cap:
+        risk_usd *= cand["btc_budget_factor"]
     lots = size_lots(sym, sl_pips, cand["pip_val"])
     if risk_mult != 1.0 or cand.get("max_risk_usd") is not None:
         raw_capped = risk_usd / (sl_pips * cand["pip_val"]) if (sl_pips > 0 and cand["pip_val"] > 0) else 0.01
@@ -2158,6 +2165,11 @@ def open_position(cand: Dict, sl_pips: float, tp_pips: float, partial_pips: floa
     if cand.get("score_halflot"):
         lots = max(0.01, round(lots * TUN_SCORE_HALF_MULT, 2))  # düşük radar skorlu sinyal → küçültülmüş lot (skor-bazlı A/B/C lite)
     is_fx = len(sym) == 6 and sym[:3].isalpha() and sym[3:].isalpha()
+    if btc_cap:
+        from backend.app.market_regime import cap_btc_lots
+        lots = cap_btc_lots(lots, sl_pips, cand["pip_val"], risk_usd)
+        if lots <= 0:
+            return None
     comm_p = (7.0 / cand["pip_val"]) if (is_fx and cand["pip_val"] > 0) else 0.0
     cost_p = cand["spread_pips"] + comm_p
     return SimPos(
@@ -2167,6 +2179,7 @@ def open_position(cand: Dict, sl_pips: float, tp_pips: float, partial_pips: floa
         partial_target_pips=partial_pips, fill_adjust=half_spread,
         slip_pips=TUN_SLIP_PIPS, cost_pips=cost_p,
         entry_atr_pips=cand.get("atr_pips", 0.0), no_fixed_tp=no_fixed_tp,
+        s3_signal_atr_pips=cand.get("s3_signal_atr_pips", 0.0),
         sl0_pips=float(sl_pips),
         time_stop_bars=int(cand.get("time_stop_bars", 0) or 0),
         entry_source=str(cand.get("entry_source") or "classic"),
@@ -2688,7 +2701,10 @@ def manage_book(book: Book, by_ts: Dict[str, Dict[float, Tuple]], ts: float, cha
                         elif TUN_BBW_EXIT_OPP_BAND and c >= m + 2.0 * sd:
                             bw_exit = ("BWOPP", c)
         if flip is not None:
-            close_position(book, pos, flip[0], flip[1], closed_ts=ts)
+            close_position(
+                book, pos, flip[0], flip[1],
+                closed_ts=ts + 300 if _s3_completion_exit(getattr(pos, "entry_source", None), getattr(pos, "symbol", "")) else ts,
+            )
         elif bw_exit is not None:
             ex_px = (round(bw_exit[1] - pos.fill_adjust, pos.digits) if pos.direction == "BUY"
                      else round(bw_exit[1] + pos.fill_adjust, pos.digits))
@@ -3012,6 +3028,21 @@ def _st_ema_against(pos, bar: Tuple, exit_maps: Optional[Dict[str, Any]]) -> boo
     return False
 
 
+def _s3_completion_exit(entry_source: Optional[str], symbol: str) -> bool:
+    return (
+        FETCH_INTERVAL == "5m"
+        and TUN_ST_FLIP_EXIT
+        and TUN_FLIP_QUOTE
+        and TUN_ST_FLIP_MIN_ATR > 0
+        and (
+            entry_source == "s3_5m"
+            or (entry_source in (None, "classic")
+                and TUN_ENTRY_MODE == "supertrend_rsi"
+                and (not MODE_SYMBOLS or symbol in MODE_SYMBOLS))
+        )
+    )
+
+
 def _momflip_exit(pos, bar: Tuple, exit_maps: Optional[Dict[str, Any]]) -> Optional[Tuple[str, float]]:
     """Erken momentum-dönüş çıkışı (MOMFLIP): pozisyon açıkken sembolün 5M SuperTrend yönü
     (veya EMA9/21 çaprazı) pozisyona karşı döndüyse bar kapanışında kapat.
@@ -3022,13 +3053,38 @@ def _momflip_exit(pos, bar: Tuple, exit_maps: Optional[Dict[str, Any]]) -> Optio
     """
     if not exit_maps:
         return None
+    if _s3_completion_exit(getattr(pos, "entry_source", None), getattr(pos, "symbol", "")):
+        i = exit_maps["ts_idx"].get(pos.symbol, {}).get(bar[0])
+        dirs = exit_maps.get("s3_st_dirs", {}).get(pos.symbol, ())
+        if i is None or i >= len(dirs) or not (0 < pos.entry_ts < bar[0] + 300):
+            return None
+        if not ((pos.direction == "BUY" and dirs[i] < 0)
+                or (pos.direction == "SELL" and dirs[i] > 0)):
+            return None
+        quote = round(
+            bar[4] - pos.fill_adjust if pos.direction == "BUY" else bar[4] + pos.fill_adjust,
+            pos.digits,
+        )
+        pnl = (quote - pos.entry_price) / pos.pip_size
+        if pos.direction == "SELL":
+            pnl = -pnl
+        if TUN_ST_FLIP_MIN_PNL > 0 and pnl < TUN_ST_FLIP_MIN_PNL:
+            return None
+        return ("MOMFLIP", quote) if forex.s3_confirmed_atr_gate(
+            pnl, pos.s3_signal_atr_pips, TUN_ST_FLIP_MIN_ATR,
+        ) else None
     if not _st_ema_against(pos, bar, exit_maps):
         return None
     c = bar[4]
-    if TUN_ST_FLIP_MIN_PNL > 0:
+    if TUN_ST_FLIP_MIN_PNL > 0 or (TUN_ST_FLIP_MIN_ATR > 0 and pos.entry_atr_pips > 0):
         pnl_pips = ((c - pos.entry_price) / pos.pip_size if pos.direction == "BUY"
                     else (pos.entry_price - c) / pos.pip_size)
-        if pnl_pips < TUN_ST_FLIP_MIN_PNL:
+        if TUN_ST_FLIP_MIN_PNL > 0 and pnl_pips < TUN_ST_FLIP_MIN_PNL:
+            return None
+        # Optional spread-adjusted threshold. Keep legacy mid-price tests reproducible.
+        if TUN_FLIP_QUOTE:
+            pnl_pips -= pos.fill_adjust / pos.pip_size
+        if TUN_ST_FLIP_MIN_ATR > 0 and pos.entry_atr_pips > 0 and pnl_pips < TUN_ST_FLIP_MIN_ATR * pos.entry_atr_pips:
             return None
     if pos.direction == "BUY":
         return ("MOMFLIP", round(c - pos.fill_adjust, pos.digits))
@@ -3362,6 +3418,14 @@ def run_replay(data: Dict[str, List[Tuple]], days: int, entry_start_ts: Optional
             exit_maps["ts_idx"][s] = {b[0]: i for i, b in enumerate(bars_s)}
             if TUN_ST_FLIP_EXIT or TUN_ST_FLIP_TIGHTEN > 0:
                 exit_maps["st_dirs"][s] = _st_dir_series(bars_s, ST_EXIT_PERIOD, ST_EXIT_MULT)
+            if (FETCH_INTERVAL == "5m" and TUN_ST_FLIP_EXIT and TUN_FLIP_QUOTE
+                    and TUN_ST_FLIP_MIN_ATR > 0
+                    and (TUN_ENTRY_MODE == "supertrend_rsi" or TUN_ARM_SYMBOLS.get("s3_5m"))):
+                exit_maps.setdefault("s3_st_dirs", {})[s] = [
+                    _st_dir_series(bars_s[max(0, i - 259):i + 1], 10, 3.0)[-1]
+                    if i >= 214 else 0
+                    for i in range(len(bars_s))
+                ]
             if TUN_EMA_FLIP_EXIT:
                 closes_s = [b[4] for b in bars_s]
                 exit_maps["ema9"][s] = _ema_series(closes_s, 9)
@@ -3780,11 +3844,18 @@ def run_replay(data: Dict[str, List[Tuple]], days: int, entry_start_ts: Optional
                     # hesaplanır: kapanmış barlar (bars[:ci]) → ortak market_regime kuralı.
                     regime_now = ""
                     regime_risk_mult = 1.0
+                    btc_budget_factor = None
                     if vname == "NEW" and (TUN_REGIME_ADAPTIVE or TUN_REGIME_TAG):
-                        regime_now = str(_regime_info(sym, bars, ci).get("regime") or "UNKNOWN")
+                        regime_features = _regime_info(sym, bars, ci)
+                        regime_now = str(regime_features.get("regime") or "UNKNOWN")
                     if replace_symbol:
                         candidates[vname] = [c for c in candidates[vname]
                                              if str(c.get("symbol", "")).upper() != sym.upper()]
+
+                    s3_signal_atr_pips = (
+                        _mini_atr_series(window)[-1] / pip_size
+                        if pip_size > 0 and _s3_completion_exit(entry_source, sym) else 0.0
+                    )
 
                     def cand(gate_note=None):
                         return {
@@ -3793,8 +3864,10 @@ def run_replay(data: Dict[str, List[Tuple]], days: int, entry_start_ts: Optional
                             "digits": spec["digits"], "spread_pips": spread_pips, "gate": gate_note,
                             "exits": mode_exits, "adx_halflot": adx_halflot, "score_halflot": score_half_flag,
                             "entry_source": entry_source,
+                            "s3_signal_atr_pips": s3_signal_atr_pips,
                             "time_stop_bars": int(mode_tsb or 0),
                             "entry_ts": ts, "regime": regime_now, "risk_mult": regime_risk_mult,
+                            "btc_budget_factor": btc_budget_factor,
                         }
 
                     # 2026-12-22 PİYASA REJİMİ ADAPTİF KAPISI (varsayılan kapalı).
@@ -3802,10 +3875,14 @@ def run_replay(data: Dict[str, List[Tuple]], days: int, entry_start_ts: Optional
                     if vname == "NEW" and TUN_REGIME_ADAPTIVE:
                         from backend.app import market_regime as _mr
                         _dec = _mr.adaptive_decision(entry_source, regime_now,
-                                                     policy_name=TUN_REGIME_POLICY)
+                                                     policy_name=TUN_REGIME_POLICY, symbol=sym,
+                                                     trend_side=regime_features.get("trend_side"),
+                                                     action=action, score=score,
+                                                     s3_btc_budget_pct=TUN_S3_BTC_BUDGET_PCT)
                         if not _dec["allow"]:
                             blocked_events.append(("REJIM", cand("REJIM")))
                             return
+                        btc_budget_factor = _dec.get("btc_budget_factor")
                         regime_risk_mult = float(_dec.get("risk_mult", 1.0) or 1.0)
 
                     # ---- Kapı zinciri (NEW: yeni kapılar da devrede; OLD: yalnız ortak kapılar) ----
@@ -4611,6 +4688,9 @@ def main():
     parser.add_argument("--be-trigger-atr-crypto", type=float, default=0.0, help="BTCUSD/ETHUSD'ye özel BE tetik tabanı (× giriş ATR'si; 0 = kapalı). Canlı `be_trigger_atr_mult_crypto` ile aynı.")
     parser.add_argument("--st-flip-exit", action="store_true", help="Açık pozisyonda 5M SuperTrend yönü ters dönünce bar kapanışında kapat (MOMFLIP — erken trend-dönüş çıkışı)")
     parser.add_argument("--st-flip-min-pnl", type=float, default=0.0, help="MOMFLIP yalnız pnl(pip) ≥ eşikken uygulansın (0 = zarardayken de erken kes)")
+    parser.add_argument("--st-flip-quote", action="store_true", help="Evaluate ATR flip threshold after half-spread adjustment")
+    parser.add_argument("--st-flip-min-atr", type=float, default=0.0, help="MOMFLIP yalnız kâr giriş ATR'sinin bu katını aşarken uygulansın (× entry ATR; 0 = kapalı)")
+    parser.add_argument("--s3-btc-budget-pct", type=float, default=50.0, help="symbol_adaptive: S3 BTCUSD bütçe yüzdesi (canlı s3_btc_budget_pct; 50 = önceki davranış)")
     parser.add_argument("--st-exit-period", type=int, default=10, help="MOMFLIP çıkış SuperTrend periyodu (canlı sinyal ST: 10)")
     parser.add_argument("--st-exit-mult", type=float, default=3.0, help="MOMFLIP çıkış SuperTrend ATR çarpanı (canlı sinyal ST: 3.0)")
     parser.add_argument("--ema-flip-exit", action="store_true", help="EMA9/EMA21 çaprazı pozisyona karşı + kapanış EMA21 ötesinde → kapat")
@@ -4652,7 +4732,12 @@ def main():
                         help="2026-12-22: işlem kaydına kapanmış mumlardan hesaplanan piyasa rejimini ekle (davranışı değiştirmez)")
     parser.add_argument("--regime-adaptive", action="store_true",
                         help="2026-12-22: RADAR/S3 adaylarını `app.market_regime` adaptif politikasıyla süz/ölçekle (varsayılan kapalı)")
-    parser.add_argument("--regime-policy", default="v1", choices=["v1", "highvol_only", "s3_highvol"],
+    try:
+        from backend.app import market_regime as _mr_cli
+        _regime_policy_choices = list(_mr_cli.POLICIES.keys())
+    except Exception:  # noqa: BLE001 - import hatasında eski sabit listeye düş
+        _regime_policy_choices = ["v1", "highvol_only", "s3_highvol"]
+    parser.add_argument("--regime-policy", default="v1", choices=_regime_policy_choices,
                         help="Adaptif rejim politikası (v1: RADAR yalnız TREND, S3 TREND+RANGE; highvol_only: yalnız HIGH_VOL kapat; s3_highvol: yalnız S3'ü HIGH_VOL'da kapat)")
     parser.add_argument("--regime-vol-ratio", type=float, default=0.0,
                         help="HIGH_VOL için ATR(14)/ATR(100) eşiği (0 = modül varsayılanı 1.5; daha dar filtre için örn. 1.8/2.0)")
@@ -4923,9 +5008,14 @@ def main():
     TUN_BE_USD_GOLD = args.be_usd_gold
     TUN_BE_RATIO_GOLD = args.be_ratio_gold
     TUN_BE_PIP_FIXED_GOLD = args.be_pip_fixed_gold
-    global TUN_ST_FLIP_EXIT, TUN_ST_FLIP_MIN_PNL, TUN_EMA_FLIP_EXIT, ST_EXIT_PERIOD, ST_EXIT_MULT
+    global TUN_ST_FLIP_EXIT, TUN_ST_FLIP_MIN_PNL, TUN_ST_FLIP_MIN_ATR, TUN_EMA_FLIP_EXIT, ST_EXIT_PERIOD, ST_EXIT_MULT
     TUN_ST_FLIP_EXIT = args.st_flip_exit
     TUN_ST_FLIP_MIN_PNL = args.st_flip_min_pnl
+    global TUN_FLIP_QUOTE
+    TUN_FLIP_QUOTE = args.st_flip_quote
+    TUN_ST_FLIP_MIN_ATR = args.st_flip_min_atr
+    global TUN_S3_BTC_BUDGET_PCT
+    TUN_S3_BTC_BUDGET_PCT = args.s3_btc_budget_pct
     TUN_EMA_FLIP_EXIT = args.ema_flip_exit
     ST_EXIT_PERIOD = args.st_exit_period
     ST_EXIT_MULT = args.st_exit_mult

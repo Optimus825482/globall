@@ -885,6 +885,7 @@ def execute_market_order(cmd: dict, *, settings: dict | None = None) -> dict:
                     # 2026-10-13: Motor OPEN_ORDER cmd'si giriş ATR'sini (pips) taşıyorsa sakla;
                     # chandelier bunu köprü-içi yeniden hesaplamaya TERCİH eder (motor köprü tutarlılığı).
                     "entry_atr_pips": float(cmd.get("entry_atr_pips", 0.0) or 0.0),
+                    "s3_signal_atr_pips": float(cmd.get("s3_signal_atr_pips") or 0.0),
                     "disable_scalper_be": cmd_disable_be,
                     "tp_cancel_on_trail": cmd_tp_cancel,
                     "hurst_regime": str(cmd.get("hurst_regime") or "UNKNOWN"),
@@ -1853,6 +1854,8 @@ def sync_with_server(api_base: str):
             "trailing_activated": (prot == "TRAILING"),
             "open_time": datetime.datetime.fromtimestamp(pos_open_ts, datetime.timezone.utc).strftime("%H:%M:%S"),
             "open_ts": pos_open_ts,
+            "open_ts_utc": pos_open_ts - server_offset,
+            "s3_signal_atr_pips": float(POSITION_EXITS.get(ticket, {}).get("s3_signal_atr_pips") or 0.0),
             # Açık pozisyonun strateji etiketi (emir açılışındaki yorum; panel rozet için)
             "strategy_tag": _original_position_tag(p),
         })

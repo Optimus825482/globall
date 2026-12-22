@@ -34,6 +34,11 @@ class TestForexAutoPaper(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(status["balance"], 1000.0)
 
     async def test_auto_paper_settings_update(self):
+        # Test kirliliği düzeltmesi (2026-12-23): update endpoint'i global _AUTO_SETTINGS'i
+        # KALICI değiştirir; sonraki test dosyaları (ör. test_sentiment_universe_scope
+        # _system_universe) kirli allowed_symbols ile yanlış sonuç alırdı. Orijinal ayar nesnesi
+        # try/finally ile geri yüklenir.
+        old_settings = forex._AUTO_SETTINGS
         new_cfg = forex.ForexAutoPaperSettings(
             enabled=False,
             balance=12500.0,
@@ -48,11 +53,14 @@ class TestForexAutoPaper(unittest.IsolatedAsyncioTestCase):
             max_spread_pips=2.0,
             allowed_symbols=["EURUSD", "GBPUSD", "XAUUSD"],
         )
-        res = await forex.update_forex_auto_paper_settings(new_cfg)
-        self.assertEqual(res["status"], "ok")
-        self.assertEqual(res["settings"]["risk_per_trade_pct"], 1.5)
-        # AUDCAD klasik sabitidir; panel listesi bunu silemez.
-        self.assertEqual(res["settings"]["allowed_symbols"], ["EURUSD", "GBPUSD", "XAUUSD"])
+        try:
+            res = await forex.update_forex_auto_paper_settings(new_cfg)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["settings"]["risk_per_trade_pct"], 1.5)
+            # AUDCAD klasik sabitidir; panel listesi bunu silemez.
+            self.assertEqual(res["settings"]["allowed_symbols"], ["EURUSD", "GBPUSD", "XAUUSD"])
+        finally:
+            forex._AUTO_SETTINGS = old_settings
 
     async def test_auto_paper_toggle_and_reset(self):
         # Toggle ON

@@ -51,7 +51,9 @@ def test_triple_barrier_and_meta_ml_training():
     assert meta_label_filter.triple_barrier_label(100.0, [100.5, 101.0], [98.0, 99.0], "BUY", 2.0, 1.5) == 0
 
     trades = []
-    for i in range(24):
+    # ML kapısı: meta_label_filter.py `ml_n < 30` iken ML_SKIP_LOW_ACC ile rule_prior'a düşer;
+    # ml_blend iddiasının test edilebilmesi için ≥30 örnek gerekiyor (36: %50/%50 dağılım korunur).
+    for i in range(36):
         win = (i % 2 == 0)
         trades.append({
             "direction": "BUY" if win else "SELL",
@@ -65,7 +67,7 @@ def test_triple_barrier_and_meta_ml_training():
             "exit_ts": 1700000000 + i * 3600,
         })
     res = meta_label_filter.train_meta_model_from_trades(trades, min_samples=20, save_to_disk=False)
-    assert res["ok"] is True and res["trained"] is True and res["n_samples"] == 24
+    assert res["ok"] is True and res["trained"] is True and res["n_samples"] == 36
 
     scored = meta_label_filter.score_meta_signal(
         "EURUSD", "BUY",

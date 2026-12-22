@@ -56,10 +56,14 @@ class KomboRegistryTests(unittest.TestCase):
         self.assertEqual([k["tag"] for k in cfg.kombo_tanimlar], ["KMB1", "KMB4", "KMB9"])
 
     def test_effective_risk_overrides_gold_budget_only_for_kombo(self):
-        cfg = forex.ForexAutoPaperSettings(risk_gold_pct=10.0, kombo_risk_pct=2.5, combo3_risk_pct=1.0)
-        self.assertEqual(forex.effective_risk_pct("XAUUSD", "kombo_m5", cfg), 2.5)
-        self.assertEqual(forex.effective_risk_pct("XAUUSD", "combo3_m5", cfg), 1.0)
-        self.assertEqual(forex.effective_risk_pct("XAUUSD", "s3_5m", cfg), 10.0)
+        # 2026-12-23: MAX_LIVE_RISK_PER_TRADE_PCT=1.5 sert tavanı tüm kollara uygulanıyor;
+        # risk_gold_pct=10.0 artık ValidationError (le=5.0). Kombo override'ın ayırt edilebilir
+        # kalması için kombo_risk_pct MAX altında (1.4) tutuldu; symbol bütçesi clamp'e uğrar.
+        cfg = forex.ForexAutoPaperSettings(risk_gold_pct=5.0, kombo_risk_pct=1.4, combo3_risk_pct=1.0)
+        self.assertEqual(forex.effective_risk_pct("XAUUSD", "kombo_m5", cfg), 1.4)   # kombo override (MAX altı)
+        self.assertEqual(forex.effective_risk_pct("XAUUSD", "combo3_m5", cfg), 1.0)  # combo3 override
+        self.assertEqual(forex.effective_risk_pct("XAUUSD", "s3_5m", cfg), 1.5)      # MAX kırpımı
+        self.assertEqual(forex.effective_risk_pct("XAUUSD", "", cfg), 1.5)
 
 
 class KomboQuotaAndJournalTests(unittest.TestCase):

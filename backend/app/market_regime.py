@@ -101,11 +101,33 @@ POLICY_S3_HIGHVOL: Dict[str, Dict[str, Tuple[bool, float]]] = {
     REGIME_UNKNOWN: {"radar": (True, 1.0), "s3_5m": (True, 1.0), "s3_15m": (True, 1.0)},
 }
 
+#: İşlem kesmeyen risk-azaltıcı varyant: TREND/RANGE/UNKNOWN ``POLICY_S3_HIGHVOL``
+#: ile aynı; HIGH_VOL'da S3 kolları açık kalır, risk çarpanı yarıya iner.
+POLICY_S3_HIGHVOL_RISK_HALF: Dict[str, Dict[str, Tuple[bool, float]]] = {
+    REGIME_TREND: {"radar": (True, 1.0), "s3_5m": (True, 1.0), "s3_15m": (True, 1.0)},
+    REGIME_RANGE: {"radar": (True, 1.0), "s3_5m": (True, 1.0), "s3_15m": (True, 1.0)},
+    REGIME_HIGH_VOL: {"radar": (True, 1.0), "s3_5m": (True, 0.5), "s3_15m": (True, 0.5)},
+    REGIME_UNKNOWN: {"radar": (True, 1.0), "s3_5m": (True, 1.0), "s3_15m": (True, 1.0)},
+}
+
+#: Aynı varyantın daha agresif risk azaltımı: HIGH_VOL'da S3 risk çarpanı 0.25.
+POLICY_S3_HIGHVOL_RISK_QUARTER: Dict[str, Dict[str, Tuple[bool, float]]] = {
+    REGIME_TREND: {"radar": (True, 1.0), "s3_5m": (True, 1.0), "s3_15m": (True, 1.0)},
+    REGIME_RANGE: {"radar": (True, 1.0), "s3_5m": (True, 1.0), "s3_15m": (True, 1.0)},
+    REGIME_HIGH_VOL: {"radar": (True, 1.0), "s3_5m": (True, 0.25), "s3_15m": (True, 0.25)},
+    REGIME_UNKNOWN: {"radar": (True, 1.0), "s3_5m": (True, 1.0), "s3_15m": (True, 1.0)},
+}
+
 POLICIES: Dict[str, Dict[str, Dict[str, Tuple[bool, float]]]] = {
     "v1": POLICY_V1,
+    "symbol_adaptive": POLICY_HIGH_VOL_ONLY,
+    "directional": POLICY_V1,
+    "directional_range80": POLICY_HIGH_VOL_ONLY,
     "highvol_only": POLICY_HIGH_VOL_ONLY,
     "s3_highvol": POLICY_S3_HIGHVOL,
     "s3_highvol_only": POLICY_S3_HIGHVOL,
+    "s3_highvol_risk_half": POLICY_S3_HIGHVOL_RISK_HALF,
+    "s3_highvol_risk_quarter": POLICY_S3_HIGHVOL_RISK_QUARTER,
 }
 
 
@@ -246,7 +268,9 @@ def compute_features(bars: Optional[Iterable[Any]], *,
     ema_fast = _ema(closes, EMA_FAST)
     ema_mid = _ema(closes, EMA_MID)
     ema_slow = _ema(closes, EMA_SLOW)
-    aligned = (ema_fast > ema_mid > ema_slow) or (ema_fast < ema_mid < ema_slow)
+    trend_side = ("BUY" if ema_fast > ema_mid > ema_slow else
+                  "SELL" if ema_fast < ema_mid < ema_slow else None)
+    aligned = trend_side is not None
     p = min(ER_PERIOD, n - 1)
     net = abs(closes[-1] - closes[-1 - p])
     path = sum(abs(closes[i] - closes[i - 1]) for i in range(n - p, n))
@@ -263,7 +287,7 @@ def compute_features(bars: Optional[Iterable[Any]], *,
         "adx": round(adx, 2), "atr_fast": atr_fast, "atr_slow": atr_slow,
         "vol_ratio": round(vol_ratio, 3), "er": round(er, 3),
         "ema_fast": round(ema_fast, 6), "ema_mid": round(ema_mid, 6),
-        "ema_slow": round(ema_slow, 6), "ema_aligned": bool(aligned),
+        "ema_slow": round(ema_slow, 6), "ema_aligned": bool(aligned), "trend_side": trend_side,
         "close": closes[-1],
     })
     return base
@@ -291,9 +315,35 @@ def arm_key(entry_source: Optional[str]) -> Optional[str]:
     return None
 
 
+# Frozen exploratory policy. Keep the raw technical gate independent of news bonuses.
+RADAR_MIN_SCORE = {
+    "BTCUSD": {REGIME_TREND: 90.0, REGIME_RANGE: 80.0},
+    "XAUUSD": {REGIME_TREND: 82.0, REGIME_RANGE: 88.0},
+}
+S3_TREND_ONLY = frozenset({"EURUSD", "GBPUSD", "US30"})
+
+
+def cap_btc_lots(lots: float, sl_pips: float, pip_val: float, budget_usd: float) -> float:
+    """Round down the final BTC stop budget. Never raise volume to the broker minimum."""
+    if not all(math.isfinite(v) and v > 0 for v in (lots, sl_pips, pip_val, budget_usd)):
+        return 0.0
+    per_lot = sl_pips * pip_val
+    if not math.isfinite(per_lot) or per_lot <= 0:
+        return 0.0
+    steps = min(lots, budget_usd / per_lot) * 100
+    if not math.isfinite(steps):
+        return 0.0
+    return math.floor(steps + 1e-10) / 100
+
+
 def adaptive_decision(entry_source: Optional[str], regime: Optional[str], *,
                       policy: Optional[Dict[str, Dict[str, Tuple[bool, float]]]] = None,
-                      policy_name: Optional[str] = None) -> Dict[str, Any]:
+                      policy_name: Optional[str] = None,
+                      symbol: Optional[str] = None,
+                      trend_side: Optional[str] = None,
+                      action: Optional[str] = None,
+                      score: Optional[float] = None,
+                      s3_btc_budget_pct: Optional[float] = None) -> Dict[str, Any]:
     """Kaynak + rejim için ``{"allow", "risk_mult", "reason", "arm", "regime"}``.
 
     Kapsam dışı kol, bilinmeyen rejim veya tanımsız kombinasyon: izin ver +
@@ -307,6 +357,19 @@ def adaptive_decision(entry_source: Optional[str], regime: Optional[str], *,
            "policy_version": f"{POLICY_VERSION}:{chosen_name}"}
     if arm is None:
         return out
+    sym = str(symbol or "").strip().upper()
+    scoped = policy is None and chosen_name == "symbol_adaptive" and arm in ("radar", "s3_5m")
+    if scoped and sym == "BTCUSD":
+        # Independent of session multipliers, including when regime data is unavailable.
+        # BTC stop bütçesi: RADAR sabit 0.5 (btc_grid: %100 stres negatif); S3 ayar sürülür.
+        out["btc_budget_factor"] = 0.5
+        if arm == "s3_5m" and s3_btc_budget_pct is not None:
+            try:
+                _pct = float(s3_btc_budget_pct)
+            except (TypeError, ValueError):
+                _pct = 50.0
+            if math.isfinite(_pct):
+                out["btc_budget_factor"] = max(0.0, min(1.0, _pct / 100.0))
     if reg not in REGIMES and reg != REGIME_UNKNOWN:
         out["reason"] = "unknown_regime_fail_open"
         return out
@@ -316,6 +379,24 @@ def adaptive_decision(entry_source: Optional[str], regime: Optional[str], *,
         out["reason"] = "unconfigured_fail_open"
         return out
     allow, mult = rule
+    if scoped and arm == "s3_5m" and sym in S3_TREND_ONLY and reg == REGIME_RANGE:
+        out.update(allow=False, risk_mult=0.0, reason="s3_symbol_range")
+        return out
+    # Use unrounded EMA order from the same closed candles as the classifier.
+    if (policy is None and arm == "radar" and allow
+            and chosen_name in ("directional", "directional_range80", "symbol_adaptive")):
+        reason = None
+        if reg == REGIME_TREND and (trend_side not in ("BUY", "SELL") or action != trend_side):
+            reason = "trend_mismatch"
+        elif scoped and reg in RADAR_MIN_SCORE.get(sym, {}):
+            out["min_score"] = RADAR_MIN_SCORE[sym][reg]
+            if (_finite(score) or 0.0) < out["min_score"]:
+                reason = "symbol_regime_score"
+        elif reg == REGIME_RANGE and (_finite(score) or 0.0) < 80.0:
+            reason = "range_score_below_80"
+        if reason:
+            out.update(allow=False, risk_mult=0.0, reason=reason)
+            return out
     out["allow"] = bool(allow)
     out["risk_mult"] = float(mult) if allow else 0.0
     out["reason"] = "allowed" if allow else "regime_blocked"

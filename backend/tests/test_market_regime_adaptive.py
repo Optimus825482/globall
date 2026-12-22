@@ -214,6 +214,46 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(mr.format_regime_turkish(mr.REGIME_HIGH_VOL), "Yüksek Oynaklık")
         self.assertNotIn("HMM", mr.compute_features(_bars_trend())["method"])
 
+    def test_s3_highvol_risk_variants_scale_instead_of_blocking(self):
+        # Mevcut s3_highvol politikası HIGH_VOL'da S3'ü hâlâ keser.
+        base = mr.adaptive_decision("s3_5m", mr.REGIME_HIGH_VOL, policy_name="s3_highvol")
+        self.assertFalse(base["allow"])
+        self.assertEqual(base["risk_mult"], 0.0)
+        # Yeni varyantlar: HIGH_VOL'da izin ver, risk çarpanını düşür.
+        for name, expected in (
+            ("s3_highvol_risk_half", 0.5),
+            ("s3_highvol_risk_quarter", 0.25),
+        ):
+            for src in ("s3_5m", "s3_15m"):
+                d = mr.adaptive_decision(src, mr.REGIME_HIGH_VOL, policy_name=name)
+                self.assertTrue(d["allow"], (name, src))
+                self.assertEqual(d["risk_mult"], expected, (name, src))
+            # RADAR HIGH_VOL'da her iki varyantta da değişmeden açık.
+            for src in (None, "classic"):
+                d = mr.adaptive_decision(src, mr.REGIME_HIGH_VOL, policy_name=name)
+                self.assertTrue(d["allow"], (name, src))
+                self.assertEqual(d["risk_mult"], 1.0, (name, src))
+            # TREND / RANGE / UNKNOWN: s3_highvol ile aynı (açık, 1.0).
+            for reg in (mr.REGIME_TREND, mr.REGIME_RANGE, mr.REGIME_UNKNOWN):
+                for src in ("radar", "s3_5m", "s3_15m"):
+                    d = mr.adaptive_decision(src, reg, policy_name=name)
+                    self.assertTrue(d["allow"], (name, reg, src))
+                    self.assertEqual(d["risk_mult"], 1.0, (name, reg, src))
+
+    def test_s3_highvol_policy_content_unchanged(self):
+        self.assertEqual(
+            mr.POLICIES["s3_highvol"][mr.REGIME_HIGH_VOL]["s3_5m"],
+            (False, 0.0),
+        )
+        self.assertEqual(
+            mr.POLICIES["s3_highvol"][mr.REGIME_HIGH_VOL]["s3_15m"],
+            (False, 0.0),
+        )
+        self.assertEqual(
+            mr.POLICIES["s3_highvol"][mr.REGIME_HIGH_VOL]["radar"],
+            (True, 1.0),
+        )
+
 
 class TestLiveAndDefaults(unittest.TestCase):
     def test_live_filter_filters_only_target_arms_and_is_fail_open(self):
@@ -277,13 +317,14 @@ class TestLiveAndDefaults(unittest.TestCase):
         from app.routers.forex import ForexAutoPaperSettings, _apply_canli_sabitler
 
         # 2026-12-22 kullanıcı talimatı: demo hesapta S3 + ATR oranı 1.8 HIGH_VOL filtresi aktif.
+        # 2026-12-23 kullanıcı onayı: demo varsayılanı symbol_adaptive.
         s = ForexAutoPaperSettings()
         self.assertTrue(s.regime_adaptive_enabled)
-        self.assertEqual(s.regime_policy, "s3_highvol")
+        self.assertEqual(s.regime_policy, "symbol_adaptive")
         self.assertEqual(s.regime_vol_ratio, 1.8)
         _apply_canli_sabitler(s)
         self.assertTrue(s.regime_adaptive_enabled)
-        self.assertEqual(s.regime_policy, "s3_highvol")
+        self.assertEqual(s.regime_policy, "symbol_adaptive")
         # Replay CLI varsayılanları hâlâ kapalı (araştırma tekrarlanabilirliği).
         import scripts.forex_replay_backtest as rp
         self.assertFalse(rp.TUN_REGIME_ADAPTIVE)

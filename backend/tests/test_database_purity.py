@@ -156,8 +156,12 @@ class TestNoSqliteDialect(unittest.TestCase):
         self.assertNotIn("lastrowid", self._DB, "psycopg'ta None döner — RETURNING id kullan")
 
     def test_no_sqlite_connection(self):
+        # mt5_outbox: kalıcı emir kuyruğu, sqlite by design (2caa632e'den beri takipte)
+        SQLITE_ALLOWED_MODULES = {"mt5_outbox.py"}
         app_dir = pathlib.Path(__file__).resolve().parents[1] / "app"
         for path in app_dir.rglob("*.py"):
+            if path.name in SQLITE_ALLOWED_MODULES:
+                continue
             self.assertNotIn("import sqlite3", path.read_text(encoding="utf-8", errors="replace"),
                              f"{path.name}: gerçek SQLite bağlantısı açılmamalı")
 

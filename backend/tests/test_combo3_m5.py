@@ -111,10 +111,10 @@ class Combo3LiveWiringTests(unittest.TestCase):
         self.assertEqual(forex.strategy_from_mt5_deal({"strategy_tag": "CMB3 200"}), forex.COMBO3_STRATEGY)
 
     def test_effective_risk_overrides_gold_budget_only_for_combo3(self):
-        cfg = forex.ForexAutoPaperSettings(risk_gold_pct=10.0, combo3_risk_pct=1.5)
-        self.assertEqual(forex.effective_risk_pct("XAUUSD", "combo3_m5", cfg), 1.5)
-        self.assertEqual(forex.effective_risk_pct("XAUUSD", "s3_5m", cfg), 10.0)
-        self.assertEqual(forex.effective_risk_pct("XAUUSD", "", cfg), 10.0)
+        cfg = forex.ForexAutoPaperSettings(risk_gold_pct=5.0, combo3_risk_pct=1.0)
+        self.assertEqual(forex.effective_risk_pct("XAUUSD", "combo3_m5", cfg), 1.0)   # combo3 override
+        self.assertEqual(forex.effective_risk_pct("XAUUSD", "s3_5m", cfg), 1.5)      # MAX kırpımı
+        self.assertEqual(forex.effective_risk_pct("XAUUSD", "", cfg), 1.5)
 
     def test_slippage_record_and_summary(self):
         cmd = {"symbol": "XAUUSD", "direction": "BUY", "lots": 0.05, "entry_source": "combo3_m5",

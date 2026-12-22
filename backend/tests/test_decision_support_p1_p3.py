@@ -8,6 +8,7 @@ Kapsanan:
 Hepsi BİLİNEN CEVAPLI sentetik veriyle sınanır: rastgele seride "kırılma var"
 demek ya da şans seviyesinde sınıflama yapmak bu testlerde kırılır.
 """
+import importlib.util
 import math
 import pathlib
 import random
@@ -125,6 +126,9 @@ class TestHmmRegime(unittest.TestCase):
         b = hmm_regime.volatility_state(self._calm_panic())
         self.assertEqual(a["prob_high_vol"], b["prob_high_vol"], "random_state sabit olmalı")
 
+    # hmmlearn yoksa short-series "yetersiz" notuna hiç ulaşılmaz (available() zaten False döner);
+    # bu test yalnız hmmlearn kurulu ortamda anlamlıdır.
+    @unittest.skipIf(importlib.util.find_spec("hmmlearn") is None, "hmmlearn kurulu değil")
     def test_short_series_unavailable(self):
         res = hmm_regime.volatility_state([0.001] * 50)
         self.assertFalse(res["available"])
