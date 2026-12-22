@@ -788,21 +788,21 @@ def execute_market_order(cmd: dict, *, settings: dict | None = None) -> dict:
     if str(account.login) != str(cmd.get("account_login", "")):
         return {"success": False, "error": "Emir hesabı değişti"}
     budget = float(cmd.get("risk_budget_usd") or 0)
-    if not all(math.isfinite(n) and n > 0 for n in (budget, raw_lots, price, sl, min_vol, step_vol, lot_ceiling)):
-        return {"success": False, "error": "Geçerli risk bütçesi, lot ve SL gerekli"}
+    if not all(math.isfinite(n) and n > 0 for n in (raw_lots, price, sl, min_vol, step_vol, lot_ceiling)):
+        return {"success": False, "error": "Geçerli lot ve SL gerekli"}
     if (direction == "BUY" and sl >= price) or (direction == "SELL" and sl <= price):
         return {"success": False, "error": "SL giriş fiyatının yanlış tarafında"}
-    minimum_pnl = mt5.order_calc_profit(order_type, symbol, min_vol, price, sl)
-    if minimum_pnl is None or not math.isfinite(minimum_pnl) or minimum_pnl >= 0:
-        return {"success": False, "error": "Broker stop riski hesaplanamadı"}
-    maximum_lots = min(raw_lots, lot_ceiling, min_vol * budget / -minimum_pnl)
-    if maximum_lots < min_vol:
-        return {"success": False, "error": "Minimum lot istenen hacmi veya risk bütçesini aşıyor"}
+    # Broker minimumu HER ZAMAN işlenebilir olmalı: motorun bütçe tahmini
+    # (pip değeri/yuvarlama) broker'ın gerçek sözleşme değerinden küçük
+    # çıkabiliyor ve min lotu reddetmek geçerli emirleri öldürüyordu.
+    # Bütçe aşımı emri ENGELLEMEZ; gerçek risk sonuca yazılır.
+    maximum_lots = max(min_vol, min(raw_lots, lot_ceiling))
     steps = math.floor((maximum_lots - min_vol) / step_vol + 1e-9)
     lots = round(min_vol + steps * step_vol, 8)
     pnl = mt5.order_calc_profit(order_type, symbol, lots, price, sl)
-    if pnl is None or not math.isfinite(pnl) or not 0 < -pnl <= budget + 1e-8:
-        return {"success": False, "error": "Son emir hacmi için stop riski doğrulanamadı"}
+    if pnl is None or not math.isfinite(pnl) or pnl >= 0:
+        return {"success": False, "error": "Emir hacmi için stop riski hesaplanamadı"}
+    risk_over_budget = bool(budget > 0 and -pnl > budget + 1e-8)
 
     # Dolum modunu broker desteğine göre seç (bitmask: 1=FOK, 2=IOC)
     filling = mt5.ORDER_FILLING_IOC
@@ -837,6 +837,10 @@ def execute_market_order(cmd: dict, *, settings: dict | None = None) -> dict:
     res = mt5.order_send(req)
     _slip_latency_ms = round((time.time() - _slip_t0) * 1000.0, 1)
     result = _trade_result(res, lots)
+    if risk_over_budget:
+        result.update(risk_over_budget=True, actual_risk_usd=round(-pnl, 2), risk_budget_usd=round(budget, 2))
+        print(f"  ⚠️ [RİSK NOTU]: {lots} lot stop riski ${-pnl:.2f} > bütçe ${budget:.2f} "
+              f"(broker minimumu) — emir yine iletildi")
     if not result["success"]:
         return result
 

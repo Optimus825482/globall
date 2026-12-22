@@ -75,7 +75,7 @@ def test_open_sends_protected_order_once_on_timeout_and_invalid_stop(bridge, mar
     market.order_send.assert_called_once()
     request = market.order_send.call_args.args[0]
     assert request["sl"] == pytest.approx(1.0988)
-    assert request["volume"] == pytest.approx(0.092)
+    assert request["volume"] == pytest.approx(0.10)
 
 
 @pytest.mark.parametrize("changes", [{"account_login": "8"}, {"generation": "old"}, {"expires_at": 0}])
@@ -103,7 +103,7 @@ def test_partial_fill_checks_exact_position_and_stop(bridge, market, opening, se
     assert result["status"] == ("partial" if protected else "unknown")
     assert result["ticket"] == 2
     assert result["filled_volume"] == 0.04
-    assert result["remaining_volume"] == pytest.approx(0.052)
+    assert result["remaining_volume"] == pytest.approx(0.06)
 
 
 def test_unfinished_journal_record_never_resends(bridge, opening, settings):
@@ -145,10 +145,16 @@ def test_automatic_exits_skip_manual_and_preserve_state_on_read_error(bridge):
 
 
 
-def test_minimum_lot_above_budget_rejects_order(bridge, market, opening, settings):
+def test_minimum_lot_above_budget_still_sends_order(bridge, market, opening, settings):
+    """Broker minimum lotu bütçeyi aşsa bile emir reddedilmez; aşım raporlanır."""
+    market.order_send.return_value = SimpleNamespace(retcode=10016, comment="broker reject")
     result = bridge.execute_command({**opening, "risk_budget_usd": 0.01}, settings)
-    assert result["status"] == "rejected"
-    market.order_send.assert_not_called()
+    market.order_send.assert_called_once()
+    assert market.order_send.call_args.args[0]["volume"] == pytest.approx(0.10)
+    assert result["risk_over_budget"] is True
+    assert result["actual_risk_usd"] == pytest.approx(13.0)
+    assert result["risk_budget_usd"] == pytest.approx(0.01)
+    assert result["status"] == "rejected"      # broker reddi; köprü kapısı değil
 
 
 def test_opposite_position_prevents_open_without_implicitly_closing(bridge, market, opening, settings):
