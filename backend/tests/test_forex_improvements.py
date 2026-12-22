@@ -281,6 +281,15 @@ class TestDXYRegimeFilter(unittest.IsolatedAsyncioTestCase):
     def test_dxy_regime_none_without_data(self):
         self.assertIsNone(forex.get_dxy_regime())
 
+    def test_dxy_regime_rebuilds_from_bridge_candles_when_cache_missing(self):
+        def rebuild(sym):
+            self.assertEqual(sym, "DXY")
+            forex._TECHNICAL_CACHE["DXY"] = {"trend": "BULLISH", "score": 80.0, "rsi": 60.0,
+                                             "cmo": 40.0, "change_pct": 0.4, "updated_at": 1.0}
+        with mock.patch.object(forex, "_rebuild_tech_from_ticks", side_effect=rebuild):
+            dxy = forex.get_dxy_regime()
+        self.assertEqual(dxy["regime"], "USD_STRONG")
+
     def test_veto_conflicting_usd_long_in_weak_dollar(self):
         # USDJPY BUY = USD_LONG; dolar zayıfken yanlış taraf
         self.assertEqual(forex.dxy_entry_veto("USDJPY", "BUY", {"regime": "USD_WEAK"}), "dxy_conflict")

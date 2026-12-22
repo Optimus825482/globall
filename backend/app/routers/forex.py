@@ -1612,6 +1612,16 @@ def get_dxy_regime() -> Optional[Dict[str, Any]]:
     """
     tech = _TECHNICAL_CACHE.get("DXY")
     if not tech:
+        # Teknik önbellek yeniden başlatma/süre dolması sonrası boş kalmış olabilir.
+        # Köprüden gelmiş DXY 5m mumları zaten varsa beklemeden yeniden hesapla;
+        # yoksa None döner. (Fonksiyon modül yüklendikten sonra çağrıldığı için
+        # aşağıda tanımlı _rebuild_tech_from_ticks'e ileri başvuru güvenlidir.)
+        try:
+            _rebuild_tech_from_ticks("DXY")
+        except Exception:  # noqa: BLE001 - rejim yoksa çağıran nötr/veri yok davranır
+            logger.debug("DXY teknik önbelleği yeniden hesaplanamadı", exc_info=True)
+        tech = _TECHNICAL_CACHE.get("DXY")
+    if not tech:
         return None
     trend = tech.get("trend", "NEUTRAL")
     score = float(tech.get("score", 50.0))

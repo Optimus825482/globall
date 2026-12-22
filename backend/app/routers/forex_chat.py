@@ -218,6 +218,7 @@ def describe_calendar(cal: Dict[str, Any]) -> str:
 
 
 _DXY_TR = {"USD_STRONG": "dolar güçlü", "USD_WEAK": "dolar zayıf", "USD_NEUTRAL": "dolar nötr/kararsız"}
+_DXY_WAIT_SEC = 4.0
 
 Step = Tuple[str, str, Awaitable[Tuple[str, Any]]]   # (id, başlık, korutin → (kullanıcı metni, model verisi))
 
@@ -358,7 +359,24 @@ def plan_steps(user_text: str, symbols: Optional[List[str]] = None) -> List[Step
         from app.routers import forex as fx
         d = await forex_research.run_blocking(fx.get_dxy_regime)
         if not d:
-            raise RuntimeError("DXY verisi yok")
+            # Sohbet taraması DXY'yi izleme listesinde tutar; köprü senkronu birkaç
+            # saniye gecikebilir (özellikle yeniden başlatma sonrası ilk istek).
+            # Kısa süre bekle, gelmezse adımı hata olarak değil "veri yok/nötr" olarak bitir.
+            try:
+                await forex_research.run_blocking(fx._note_forex_viewed, "DXY", "5m")
+                deadline = time.time() + _DXY_WAIT_SEC
+                while not d and time.time() < deadline:
+                    await asyncio.sleep(0.5)
+                    d = await forex_research.run_blocking(fx.get_dxy_regime)
+            except Exception as exc:  # noqa: BLE001 - rejim eksikliği sohbeti düşürmesin
+                logger.info("DXY rejimi beklenirken hata: %s", exc)
+        if not d:
+            return ("Dolar rejimi (15 dk teknik trend/RSI): veri şu an alınamadı "
+                    "(DXY mumu köprüden gelmedi). Dolar yönü belirsiz; nötr kabul et ve "
+                    "bunu yanıtında açıkça belirt."), {
+                "rejim": None, "yorum": "veri yok", "ufuk": "15m", "trend": None,
+                "score": None, "veri_var": False,
+            }
         label = _DXY_TR.get(d.get("regime"), "dolar nötr/kararsız")
         # 2026-11-12: ufuk YAZILMALI. Bu araç 15 dk trend/RSI'ye bakar; küresel nabız
         # notu ise GÜNLÜK değişime. Aynı cümlede "nötr" ile "güçlü" yan yana gelince
@@ -375,7 +393,7 @@ def plan_steps(user_text: str, symbols: Optional[List[str]] = None) -> List[Step
         return ("Dolar rejimi (15 dk teknik trend/RSI): {lab}{trend}"
                 ". Günlük yön için 'küresel varlık nabzı' notuna bak.".format(
                     lab=label, trend=_trend_txt)),                {"rejim": d.get("regime"), "yorum": label, "ufuk": "15m",
-                "trend": d.get("trend"), "score": d.get("score")}
+                "trend": d.get("trend"), "score": d.get("score"), "veri_var": True}
     steps.append(("dxy", "Dolar rejimi", _dxy()))
     return steps
 

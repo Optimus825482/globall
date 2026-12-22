@@ -111,6 +111,44 @@ def test_build_context_marks_empty_research():
     assert ctx["teknik_analiz"] == [{"yon": "SELL"}] and ctx["ekonomik_takvim"] == {"x": 1}
 
 
+def _dxy_step_coro():
+    steps = forex_chat.plan_steps("test", ["EURUSD"])
+    dxy = next(coro for sid, _label, coro in steps if sid == "dxy")
+    for sid, _label, coro in steps:
+        if sid != "dxy":
+            coro.close()
+    return dxy
+
+
+def test_dxy_chat_step_returns_neutral_when_data_missing(monkeypatch):
+    from app.routers import forex as fx
+
+    async def fake_run(fn, *args):
+        return fn(*args)
+
+    monkeypatch.setattr(forex_chat, "_DXY_WAIT_SEC", 0.0)
+    monkeypatch.setattr(forex_research, "run_blocking", fake_run)
+    monkeypatch.setattr(fx, "get_dxy_regime", lambda: None)
+    monkeypatch.setattr(fx, "_note_forex_viewed", lambda *a, **k: None)
+    text, data = asyncio.run(_dxy_step_coro())
+    assert "veri şu an alınamadı" in text
+    assert data == {"rejim": None, "yorum": "veri yok", "ufuk": "15m",
+                    "trend": None, "score": None, "veri_var": False}
+
+
+def test_dxy_chat_step_formats_available_regime(monkeypatch):
+    from app.routers import forex as fx
+
+    async def fake_run(fn, *args):
+        return fn(*args)
+
+    monkeypatch.setattr(forex_research, "run_blocking", fake_run)
+    monkeypatch.setattr(fx, "get_dxy_regime", lambda: {"regime": "USD_WEAK", "trend": "BEARISH", "score": 72.0})
+    text, data = asyncio.run(_dxy_step_coro())
+    assert "dolar zayıf" in text and "trend BEARISH" in text
+    assert data["rejim"] == "USD_WEAK" and data["veri_var"] is True
+
+
 def test_get_candles_prefers_mt5_and_falls_back_to_yahoo(monkeypatch):
     bars = _trend(n=80)
     monkeypatch.setattr(forex_research, "mt5_candles", lambda s, tf: bars if tf == "5m" else [])
