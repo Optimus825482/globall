@@ -137,7 +137,6 @@ async def run_macd_cross_h4_scan() -> List[Dict[str, Any]]:
                     ev["atr_pips"],
                     88.0,
                     ev["reason"],
-                    1.0,
                 )
                 if res.get("ok"):
                     pending = (getattr(fx, "_MT5_STATE", None) or {}).get("pending_commands") or []

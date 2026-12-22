@@ -156,7 +156,6 @@ async def run_bb_squeeze_h1_scan() -> List[Dict[str, Any]]:
                     ev["atr_pips"],
                     85.0,
                     ev["reason"],
-                    1.0,
                 )
                 if res.get("ok"):
                     pending = (getattr(fx, "_MT5_STATE", None) or {}).get("pending_commands") or []

@@ -92,8 +92,6 @@ NEWS_DECISIVE = 1.0                # ağırlıklı net etki bu eşiği aşarsa d
 NEWS_SUPPORT_SCORE_RELIEF = 0.5    # veri yönü destekliyorsa teknik puan eşiği bu kadar gevşer
 LEVEL_CLEARANCE = 0.8              # karşı seviye en az stop mesafesinin bu katı uzakta olmalı; daha yakınsa LOT küçülür
 LEVEL_HARD_BLOCK = 0.15            # seviye stop mesafesinin %15'inden de yakınsa (neredeyse üstünde) yine de açılmaz
-NEWS_OPPOSE_LOT_MULT = 0.5         # açıklanan veri teknik yönle çelişiyorsa engellemek yerine lot bu çarpanla küçülür
-MIN_SIZE_MULT = 0.25               # birleşik küçültme tabanı
 
 _last_open: Dict[str, float] = {}  # sembol -> son açılış zamanı (süreç ömrü)
 
@@ -200,10 +198,9 @@ def plan_trade(analysis: Dict[str, Any], scan_row: Optional[Dict[str, Any]], cal
             continue
     # Açıklanmış verinin SONUCU teknik yönü destekler ya da bloklar (veri varsa bile sonuca bakılır).
     effect = news_effect(calendar, sym, bias)
-    size_mult, size_notes = 1.0, []
+    size_notes = []
     if effect["verdict"] == "opposes":
-        size_mult *= NEWS_OPPOSE_LOT_MULT
-        size_notes.append("açıklanan veri teknik yönle çelişiyor (lot ×%.2g): %s" % (NEWS_OPPOSE_LOT_MULT, "; ".join(effect["lines"][:2])))
+        size_notes.append("açıklanan veri teknik yönle çelişiyor: %s" % "; ".join(effect["lines"][:2]))
     min_score = (MIN_EXPLICIT_SCORE if explicit else MIN_OWN_SCORE) - (NEWS_SUPPORT_SCORE_RELIEF if effect["verdict"] == "supports" else 0.0)
     if abs(float(analysis.get("score", 0))) < min_score:
         return {"ok": False, "reason": "teknik sinyal gücü düşük"}
@@ -219,12 +216,10 @@ def plan_trade(analysis: Dict[str, Any], scan_row: Optional[Dict[str, Any]], cal
             kind = "dirence" if bias == "BUY" else "desteğe"
             if gap < LEVEL_HARD_BLOCK * sl_dist:
                 return {"ok": False, "reason": f"{kind} neredeyse üzerinde ({gap / pip_size:.0f} pip); hedefe yer yok"}
-            room = gap / (LEVEL_CLEARANCE * sl_dist)
-            size_mult *= room
-            size_notes.append(f"{kind} yakın ({gap / pip_size:.0f} pip): lot ×{room:.2f}")
+            size_notes.append(f"{kind} yakın ({gap / pip_size:.0f} pip)")
     # PERAKENDE KONUMLANMA (Myfxbook) + BİLEŞİK SENTIMENT: VETO ETMEZ, destek amaçlıdır.
-    # Kalabalık (%80+) teknik sinyalle AYNI yönde aşırı yığılmışsa (tuzak/stop-avı riski)
-    # lot ×0.5 küçültülür; ters yöndeyse tam lot + likidite desteği notu eklenir.
+    # Kalabalık (%80+) teknik sinyalle AYNI yönde aşırı yığılmışsa not düşülür (lot küçültülmez);
+    # ters yöndeyse likidite desteği notu eklenir.
     try:
         from app import retail_sentiment as _rs
         retail = _rs.brief(sym)
@@ -244,11 +239,9 @@ def plan_trade(analysis: Dict[str, Any], scan_row: Optional[Dict[str, Any]], cal
         _lp = float(retail.get("long_pct") or 0.0)
         _sp = float(retail.get("short_pct") or 0.0)
         if bias == "BUY" and _lp >= 80.0:
-            size_mult *= 0.5
-            size_notes.append(f"perakende aşırı LONG (%{_lp:.0f}): lot ×0.5")
+            size_notes.append(f"perakende aşırı LONG (%{_lp:.0f})")
         elif bias == "SELL" and _sp >= 80.0:
-            size_mult *= 0.5
-            size_notes.append(f"perakende aşırı SHORT (%{_sp:.0f}): lot ×0.5")
+            size_notes.append(f"perakende aşırı SHORT (%{_sp:.0f})")
         elif (bias == "SELL" and _lp >= 80.0) or (bias == "BUY" and _sp >= 80.0):
             retail_support_note = f"; perakende kalabalığına ters yön (likidite desteği)"
 
@@ -269,18 +262,17 @@ def plan_trade(analysis: Dict[str, Any], scan_row: Optional[Dict[str, Any]], cal
     except Exception:  # noqa: BLE001
         reflection_info = {}
 
-    size_mult = max(MIN_SIZE_MULT, round(size_mult, 3))
     return {"ok": True, "reason": "tüm kapılar geçti", "plan": {
         "symbol": sym, "direction": bias, "entry_price": price, "sl_pips": round(sl_dist / pip_size, 1),
         "tp_pips": round(tp_dist / pip_size, 1), "atr_pips": round(float(atr) / pip_size, 1), "score": analysis.get("score"),
-        "news": effect, "size_mult": size_mult, "retail": retail, "sentiment": sentiment_info,
+        "news": effect, "retail": retail, "sentiment": sentiment_info,
         "smc": smc_info, "reflection": reflection_info,
         "note": (f"Kullanıcı komutuyla; teknik {bias} ({float(analysis.get('score', 0)):+.1f})" if explicit else
                  f"Teknik {bias} ({float(analysis.get('score', 0)):+.1f}), TradingView {scan_row.get('summary')}, "
                  f"uyum %{int(float(scan_row.get('agreement', 0)) * 100)}")
                 + (f"; haber DESTEKLİYOR: {effect['lines'][0]}" if effect["verdict"] == "supports" else "")
                 + retail_support_note
-                + (f"; KÜÇÜLTÜLMÜŞ LOT (×{size_mult:g}): " + " | ".join(size_notes) if size_notes else "")}}
+                + (f"; not: " + " | ".join(size_notes) if size_notes else "")}}
 
 
 async def open_from_scan(analyses: Dict[str, Dict[str, Any]], scan: Dict[str, Any],
@@ -443,7 +435,6 @@ async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str
         logger.warning("Fırsat EV kalkanı kapısı hatası (%s): %s", sym, exc)
 
     # 5) Radar Faz 1 & Faz 2 Quant / Makro Kalkanı (Kalman aşırı uzama, Hurst testere, HMM şok, Makro karşıtlık)
-    lots_mult = 1.0
     try:
         rc = getattr(fx, "_RADAR_CACHE", None)
         if isinstance(rc, tuple) and len(rc) >= 2 and isinstance(rc[1], dict):
@@ -456,22 +447,16 @@ async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str
                     if abs(kz) >= 2.8:
                         skipped.append({"symbol": sym, "reason": f"Kalman aşırı uzama (Z={kz:+.1f}): geç kovalama engellendi"})
                         return
-                    lots_mult *= 0.60
                 if rcand.get("hmm_regime") == "SHOCK_VOLATILITY":
                     hmm_conf = float(rcand.get("hmm_confidence") or 0.0)
                     if hmm_conf >= 0.85:
                         skipped.append({"symbol": sym, "reason": "HMM şok volatilite rejimi: işlem pas geçildi"})
                         return
-                    if hmm_conf >= 0.60:
-                        lots_mult *= 0.55
-                if rcand.get("hurst_regime") == "RANDOM_WALK":
-                    lots_mult *= 0.5
                 if rcand.get("macro_alignment") == "OPPOSING":
                     m_delta = float(rcand.get("macro_delta") or 0.0)
                     if m_delta <= -5.0:
                         skipped.append({"symbol": sym, "reason": f"Güçlü karşıt makro baskı ({rcand.get('macro_note') or m_delta})"})
                         return
-                    lots_mult *= 0.5
     except Exception as exc:  # noqa: BLE001
         logger.warning("Fırsat quant/makro kapısı hatası (%s): %s", sym, exc)
 
@@ -479,13 +464,9 @@ async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str
     meta_context: Dict[str, Any] = {}
     try:
         from app.daily_bias_filter import get_daily_bias, daily_bias_alignment
-        from app.meta_label_filter import score_meta_signal
 
         dbias = get_daily_bias(fx, sym)
         d_align = daily_bias_alignment(dbias.get("bias", "NEUTRAL"), plan.get("direction", ""))
-        if d_align == "COUNTER":
-            lots_mult *= 0.5
-
         rc_meta = getattr(fx, "_RADAR_CACHE", None)
         rcand_m = {}
         if isinstance(rc_meta, tuple) and len(rc_meta) >= 2 and isinstance(rc_meta[1], dict):
@@ -505,17 +486,6 @@ async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str
             "macro_alignment": macro_align,
             "spread_sl_ratio": spread_ratio,
         }
-        meta_res = score_meta_signal(
-            sym,
-            str(plan.get("direction") or ""),
-            daily_alignment=d_align,
-            hurst_regime=hurst_reg,
-            hmm_regime=hmm_reg,
-            kalman_zscore=kz_val,
-            macro_alignment=macro_align,
-            spread_sl_ratio=spread_ratio,
-        )
-        lots_mult *= float(meta_res.get("size_mult") or 1.0)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Fırsat daily-bias/meta kapısı hatası (%s): %s", sym, exc)
 
@@ -541,7 +511,6 @@ async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str
     except Exception as exc:  # noqa: BLE001
         logger.warning("Fırsat seri-SL soğuma kapısı hatası (%s): %s", sym, exc)
 
-    lots_mult = max(MIN_SIZE_MULT, lots_mult * float(plan.get("size_mult") or 1.0)) if plan.get("size_mult", 1.0) < 1.0 else lots_mult
     open_kwargs: Dict[str, Any] = {}
     try:
         import inspect
@@ -553,7 +522,7 @@ async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str
     except Exception:  # noqa: BLE001
         pass
     res = await fx.open_scan_position(sym, plan["direction"], plan["sl_pips"], plan["tp_pips"], plan["atr_pips"],
-                                float(plan.get("score") or 0), plan["note"], lots_mult, **open_kwargs)
+                                float(plan.get("score") or 0), plan["note"], **open_kwargs)
     if not res.get("ok"):
         skipped.append({"symbol": sym, "reason": res.get("reason", "emir yazılamadı")})
         return

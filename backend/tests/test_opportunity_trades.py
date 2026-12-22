@@ -69,19 +69,16 @@ def test_opposing_level_nearly_on_top_still_blocks_sell_uses_supports():
     assert not v["ok"] and "desteğe" in v["reason"]
 
 
-def test_close_level_shrinks_lot_instead_of_blocking():
-    v = plan(analysis(levels={"resistances": [{"price": 4003.0}], "supports": []}))        # stop 6, boşluk 3 → 3/4.8
-    assert v["ok"] and v["plan"]["size_mult"] == pytest.approx(0.625) and "KÜÇÜLTÜLMÜŞ LOT" in v["plan"]["note"]
-    assert plan()["plan"]["size_mult"] == 1.0                                               # uzak seviye: tam lot
+def test_close_level_does_not_shrink_lot():
+    v = plan(analysis(levels={"resistances": [{"price": 4003.0}], "supports": []}))
+    assert v["ok"] and "size_mult" not in v["plan"] and "dirence yakın" in v["plan"]["note"]
 
 
-def test_opposing_news_halves_lot_and_stacks_with_level_room():
+def test_opposing_news_does_not_shrink_lot():
     v = plan(cal=released({"XAUUSD": -1}))
-    assert v["ok"] and v["plan"]["size_mult"] == 0.5 and "ABD CPI" in v["plan"]["note"]
+    assert v["ok"] and "size_mult" not in v["plan"] and "ABD CPI" in v["plan"]["note"]
     both = plan(analysis(levels={"resistances": [{"price": 4003.0}], "supports": []}), cal=released({"XAUUSD": -1}))
-    assert both["plan"]["size_mult"] == pytest.approx(0.312, abs=0.001)
-    floor = plan(analysis(levels={"resistances": [{"price": 4001.0}], "supports": []}), cal=released({"XAUUSD": -1}))
-    assert floor["plan"]["size_mult"] == ot.MIN_SIZE_MULT
+    assert both["ok"] and "size_mult" not in both["plan"]
 
 
 # ----------------------------------------------------------------------------- demo hesaba emir
@@ -154,7 +151,7 @@ def test_strategy_labels_and_deal_inference():
 def _patch_open(monkeypatch, ok=True, reason="x"):
     calls = []
 
-    async def fake_open(sym, direction, sl, tp, atr, score, note, lots_mult=1.0):
+    async def fake_open(sym, direction, sl, tp, atr, score, note, **kwargs):
         calls.append((sym, direction))
         return {"ok": True, "cmd_id": "CMD-1", "lots": 0.02, "risk_usd": 10.0} if ok else {"ok": False, "reason": reason}
 
@@ -381,7 +378,7 @@ def test_bull_trap_guard_uses_real_score_scale_and_agreement():
 def test_open_requested_blocks_opposite_direction_and_opens_matching(monkeypatch):
     seen = {}
 
-    async def fake_open(sym, direction, sl, tp, atr, score, note, lots_mult=1.0):
+    async def fake_open(sym, direction, sl, tp, atr, score, note, **kwargs):
         seen.update(sym=sym, direction=direction)
         return {"ok": True, "lots": 0.01, "risk_usd": 2.0, "cmd_id": "CMD-9"}
 
@@ -616,19 +613,19 @@ def test_auto_scan_state_and_run_periodic_opportunity_scan(monkeypatch):
 def test_retail_sentiment_soft_sizing_and_sentiment_bonus(monkeypatch):
     from app import retail_sentiment, sentiment_index
 
-    # 1) Perakende %85 LONG iken BUY -> veto etmez, lot x0.5 küçültür
+    # 1) Perakende %85 LONG iken BUY -> veto etmez, lot küçültmez; yalnız not düşer
     monkeypatch.setattr(retail_sentiment, "brief", lambda sym: {"long_pct": 85.0, "short_pct": 15.0})
     monkeypatch.setattr(sentiment_index, "summarize", lambda sym: {"score": 40.0, "coverage": 1.0, "label": "LONG"})
     a = analysis(symbol="XAUUSD", bias="BUY", score=3.5, levels={"resistances": [], "supports": []})
     v_same = ot.plan_trade(a, SCAN, None, 0.1)
-    assert v_same["ok"] and v_same["plan"]["size_mult"] == 0.5
+    assert v_same["ok"] and "size_mult" not in v_same["plan"]
     assert "perakende aşırı LONG" in v_same["plan"]["note"]
 
-    # 2) Perakende %85 LONG iken SELL -> ters yön likidite desteği, tam lot (1.0)
+    # 2) Perakende %85 LONG iken SELL -> ters yön likidite desteği notu
     a_sell = analysis(symbol="XAUUSD", bias="SELL", score=-3.5, levels={"resistances": [], "supports": []})
     sr_sell = {**SCAN, "direction": "SELL", "summary": "SELL", "average": -0.5}
     v_opp = ot.plan_trade(a_sell, sr_sell, None, 0.1)
-    assert v_opp["ok"] and v_opp["plan"]["size_mult"] == 1.0
+    assert v_opp["ok"] and "size_mult" not in v_opp["plan"] and "likidite desteği" in v_opp["plan"]["note"]
     assert "likidite desteği" in v_opp["plan"]["note"]
 
     # 3) Bileşik sentiment sıralama bonusu: uyumlu +0.15, güçlü zıt -0.10
@@ -638,14 +635,14 @@ def test_retail_sentiment_soft_sizing_and_sentiment_bonus(monkeypatch):
     assert ot._sentiment_rank_bonus("XAUUSD", "SELL") == 0.15
 
 
-def test_kalman_and_hmm_soft_scaling_and_hard_veto(monkeypatch):
-    from app import daily_bias_filter, meta_label_filter
+def test_kalman_and_hmm_hard_veto_without_size_scaling(monkeypatch):
+    from app import daily_bias_filter
 
-    recorded_mults = []
+    calls = []
 
-    async def fake_open(sym, direction, sl, tp, atr, score, note, lots_mult=1.0):
-        recorded_mults.append((sym, lots_mult))
-        return {"ok": True, "cmd_id": "CMD-1", "lots": round(0.02 * lots_mult, 2), "risk_usd": 10.0}
+    async def fake_open(sym, direction, sl, tp, atr, score, note, **kwargs):
+        calls.append((sym, kwargs))
+        return {"ok": True, "cmd_id": "CMD-1", "lots": 0.02, "risk_usd": 10.0}
 
     monkeypatch.setattr(fx, "open_scan_position", fake_open)
     monkeypatch.setattr(fx, "get_symbol_trading_specs", lambda sym, **k: {"pip_size": 0.1, "pip_val": 10.0})
@@ -653,42 +650,35 @@ def test_kalman_and_hmm_soft_scaling_and_hard_veto(monkeypatch):
     monkeypatch.setattr(fx._AUTO_SETTINGS, "dxy_filter_enabled", False, raising=False)
     monkeypatch.setattr(fx._AUTO_SETTINGS, "correlation_guard", False, raising=False)
     monkeypatch.setattr(daily_bias_filter, "get_daily_bias", lambda *a, **k: {"bias": "NEUTRAL"})
-    monkeypatch.setattr(meta_label_filter, "score_meta_signal", lambda *a, **k: {"size_mult": 1.0, "verdict": "PASS"})
 
     a = analysis(symbol="XAUUSD", bias="BUY", score=3.5, levels={"resistances": [], "supports": []})
 
-    # 1) Kalman 2.2 <= |z| < 2.8 -> soft scaling (0.60x)
-    ot._last_open.clear()
-    recorded_mults.clear()
+    # 1) Kalman 2.2 <= |z| < 2.8 -> lot küçültme YOK, işlem açılır
+    ot._last_open.clear(); calls.clear()
     monkeypatch.setattr(fx, "_RADAR_CACHE", (time.time(), {"candidates": [
         {"symbol": "XAUUSD", "kalman_overextended": True, "kalman_zscore": 2.4}
     ]}))
     res_k_soft = asyncio.run(ot.open_from_scan({"XAUUSD": a}, {"all": [SCAN]}, None))
-    assert len(res_k_soft["opened"]) == 1
-    assert recorded_mults[0][1] == pytest.approx(0.60)
+    assert len(res_k_soft["opened"]) == 1 and len(calls) == 1
 
     # 2) Kalman |z| >= 2.8 -> hard veto
-    ot._last_open.clear()
-    recorded_mults.clear()
+    ot._last_open.clear(); calls.clear()
     monkeypatch.setattr(fx, "_RADAR_CACHE", (time.time(), {"candidates": [
         {"symbol": "XAUUSD", "kalman_overextended": True, "kalman_zscore": 2.9}
     ]}))
     res_k_veto = asyncio.run(ot.open_from_scan({"XAUUSD": a}, {"all": [SCAN]}, None))
     assert not res_k_veto["opened"] and "Kalman aşırı uzama" in res_k_veto["skipped"][0]["reason"]
 
-    # 3) HMM SHOCK_VOLATILITY 0.60 <= conf < 0.85 -> soft scaling (0.55x)
-    ot._last_open.clear()
-    recorded_mults.clear()
+    # 3) HMM SHOCK_VOLATILITY conf 0.70 -> lot küçültme YOK, işlem açılır
+    ot._last_open.clear(); calls.clear()
     monkeypatch.setattr(fx, "_RADAR_CACHE", (time.time(), {"candidates": [
         {"symbol": "XAUUSD", "hmm_regime": "SHOCK_VOLATILITY", "hmm_confidence": 0.70}
     ]}))
     res_h_soft = asyncio.run(ot.open_from_scan({"XAUUSD": a}, {"all": [SCAN]}, None))
-    assert len(res_h_soft["opened"]) == 1
-    assert recorded_mults[0][1] == pytest.approx(0.55)
+    assert len(res_h_soft["opened"]) == 1 and len(calls) == 1
 
     # 4) HMM SHOCK_VOLATILITY conf >= 0.85 -> hard veto
-    ot._last_open.clear()
-    recorded_mults.clear()
+    ot._last_open.clear(); calls.clear()
     monkeypatch.setattr(fx, "_RADAR_CACHE", (time.time(), {"candidates": [
         {"symbol": "XAUUSD", "hmm_regime": "SHOCK_VOLATILITY", "hmm_confidence": 0.90}
     ]}))

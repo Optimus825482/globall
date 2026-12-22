@@ -144,7 +144,6 @@ async def run_donchian_h1_scan() -> List[Dict[str, Any]]:
                     ev["atr_pips"],
                     85.0,
                     ev["reason"],
-                    1.0,
                 )
                 if res.get("ok"):
                     # Tag command with DONCHIAN_H1 for isolated performance tracking

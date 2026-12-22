@@ -970,7 +970,7 @@ def scan_lot_estimate(sym: str, sl_pips: float) -> Optional[float]:
 
 
 async def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: float, atr_pips: float,
-                       score: float, note: str, lots_mult: float = 1.0,
+                       score: float, note: str,
                        meta_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Sohbet "Fırsat taraması": motorun KOMUT KUYRUĞUYLA kayıtlı DEMO MT5 hesabına işlem açar.
 
@@ -997,10 +997,6 @@ async def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: 
     blocked_syms = {str(x).strip().upper() for x in (getattr(_AUTO_SETTINGS, "blocked_symbols", []) or [])}
     if key in blocked_syms or sym.upper() in blocked_syms:
         return {"ok": False, "reason": "sembol kara listede (blocked_symbols)"}
-    if getattr(_AUTO_SETTINGS, "proof_scope_enabled", False):
-        scope = {str(x).strip().upper() for x in (getattr(_AUTO_SETTINGS, "proof_scope_symbols", []) or [])}
-        if scope and key not in scope and sym.upper() not in scope:
-            lots_mult = min(lots_mult, 0.65)
     pending_same = [
         c for c in (st.get("pending_commands") or [])
         if isinstance(c, dict)
@@ -1039,10 +1035,6 @@ async def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: 
     lots, why = _scan_lot_size(sym, sl_pips, balance, pip_val)
     if lots is None:
         return {"ok": False, "reason": why}
-    if lots_mult < 1.0:
-        lots = math.floor(lots * lots_mult * 100 + 1e-9) / 100.0
-        if lots <= 0:
-            return {"ok": False, "reason": "risk çarpanı sonrası lot minimumun altında"}
 
     settings = _AUTO_SETTINGS
     generation = st.get("generation")

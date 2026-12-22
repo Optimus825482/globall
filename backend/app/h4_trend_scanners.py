@@ -172,7 +172,7 @@ async def run_h4_trend_scans() -> List[Dict[str, Any]]:
             results.append(ev)
             if ev.get("signal") in ("BUY", "SELL"):
                 res = await fx.open_scan_position(
-                    sym, ev["signal"], ev["sl_pips"], ev["tp_pips"], ev["atr_pips"], 88.0, ev["reason"], 1.0
+                    sym, ev["signal"], ev["sl_pips"], ev["tp_pips"], ev["atr_pips"], 88.0, ev["reason"]
                 )
                 if res.get("ok"):
                     pending = (getattr(fx, "_MT5_STATE", None) or {}).get("pending_commands") or []
