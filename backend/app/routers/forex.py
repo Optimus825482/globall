@@ -1363,6 +1363,59 @@ def _order_entry_arms(
     return ordered
 
 
+def apply_regime_adaptive_filter(
+    candidates: List[Dict[str, Any]],
+    *,
+    bars_loader=None,
+    policy_name: str = "v1",
+    vol_ratio: float = 0.0,
+) -> Tuple[List[Dict[str, Any]], List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]]]:
+    """RADAR/S3 adaylarını piyasa rejimine göre süzer (saf koordinasyon; karar motorda).
+
+    Kapanmış 5m mumlar sembol başına bir kez yüklenir (``market_regime.LOOKBACK``
+    bar) ve ``app.market_regime`` ortak kuralına verilir. Kapsam dışı kollar
+    (FVG, Donchian, squeeze, ...) olduğu gibi bırakılır. Eksik veri rejimi
+    ``UNKNOWN`` yapar ve mevcut davranış korunur (fail-open). Döner:
+    ``(kalan_adaylar, [(aday, karar, özellikler), ...])``.
+    """
+    from app import market_regime
+
+    loader = bars_loader or _s3_bars_for
+    kept: List[Dict[str, Any]] = []
+    blocked: List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
+    features_by_symbol: Dict[str, Dict[str, Any]] = {}
+    for cand in candidates or []:
+        src = cand.get("entry_source")
+        arm = market_regime.arm_key(src)
+        if arm is None:
+            kept.append(cand)
+            continue
+        item = dict(cand)
+        sym = str(item.get("symbol", "")).upper()
+        if sym not in features_by_symbol:
+            try:
+                bars = loader(sym, "5m", limit=market_regime.LOOKBACK) or []
+                _kw = {"vol_ratio_high": float(vol_ratio)} if float(vol_ratio or 0.0) > 0 else {}
+                features_by_symbol[sym] = market_regime.compute_features(bars, **_kw)
+            except Exception:  # noqa: BLE001 - ölçüm hatası girişi sessizce kesmesin
+                features_by_symbol[sym] = {
+                    "available": False, "regime": market_regime.REGIME_UNKNOWN,
+                    "reason": "loader_error",
+                }
+        info = features_by_symbol[sym]
+        item["regime"] = str(info.get("regime") or market_regime.REGIME_UNKNOWN)
+        decision = market_regime.adaptive_decision(src, item["regime"], policy_name=policy_name)
+        item["regime_decision"] = decision
+        if not decision.get("allow", True):
+            blocked.append((item, decision, info))
+            continue
+        mult = float(decision.get("risk_mult", 1.0) or 1.0)
+        if mult != 1.0:
+            item["risk_mult"] = float(item.get("risk_mult", 1.0) or 1.0) * mult
+        kept.append(item)
+    return kept, blocked
+
+
 def _commit_arm_quota(cand: Dict[str, Any]) -> None:
     """Sayaç yalnız emir kuyruğa (veya paper kayda) girince, mum başına bir kez."""
     meta = cand.get("_arm_quota") or {}
@@ -6133,6 +6186,9 @@ class ForexAutoPaperSettings(BaseModel):
     adx_filter_enabled: bool = Field(True, description="ADX trend gücü / testere kalkanı: ADX < 20.0 olduğunda testere/yatay rejimde işlem açılmaz. Canlı varsayılan AÇIK (2026-10-17: 588 testere işlemini ve -$394 zararı engeller).")
     adx_min: float = Field(20.0, ge=0.0, le=50.0, description="ADX minimum trend gücü eşiği (Varsayılan 20.0: Testere/Choppy filtresi)")
     supertrend_filter_enabled: bool = Field(True, description="SuperTrend yön teyidi: giriş yalnızca SuperTrend yönüyle aynı tarafta açılır")
+    regime_adaptive_enabled: bool = Field(True, description="Piyasa rejimi adaptif yönetimi (2026-12-22): RADAR ve S3 adaylarını kapanmış 5m mumlardan hesaplanan TREND/RANGE/HIGH_VOL rejimine göre süzer. 2026-12-22 kullanıcı talimatıyla DEMO hesapta etkinleştirildi: yalnızca S3 kolları ATR(14)/ATR(100) >= 1.8 olan HIGH_VOL rejiminde kapatılır (s3_highvol). Kanıt: reports/fx_regime/README.md, reports/fx_regime_long/README.md, reports/fx_regime_narrow_s3/README.md")
+    regime_policy: str = Field("s3_highvol", pattern="^(v1|highvol_only|s3_highvol)$", description="Adaptif rejim politikası: v1 (RADAR yalnız TREND; S3 TREND+RANGE; HIGH_VOL'da ikisi de kapalı), highvol_only (yalnız HIGH_VOL'da ikisi de kapalı) veya s3_highvol (yalnız S3 kolları HIGH_VOL'da kapalı; RADAR'a dokunmaz). Yalnız regime_adaptive_enabled=True iken etkilidir.")
+    regime_vol_ratio: float = Field(1.8, ge=1.0, le=5.0, description="HIGH_VOL eşiği: ATR(14)/ATR(100) oranı bu değerin üzerindeyse yüksek oynaklık sayılır. Demo etkin değeri 1.8 (rapor: reports/fx_regime_narrow_s3/README.md); daha geniş filtre 1.5.")
     ev_guard_enabled: bool = Field(True, description="Sembol EV kalkanı: zaman penceresinde sermaye yakan semboller otomatik dinlenmeye alınır")
     require_mt5_connection: bool = Field(True, description="MT5 köprüsü bağlı değilken YENİ işlem açılmaz (paper'a sessiz kayma + gerçek MT5 pozisyonunun yanlışlıkla kapanması biter — #7). False yapılırsa eski davranış: köprü yokken paper motoru devreye girer.")
     llm_review_enabled: bool = Field(False, description="LLM Trader incelemesi: motor işlem açmadan ÖNCE ikinci görüş sordurur (varsayılan KAPALI — 342 karar ölçümünde AUC 0.477, Brier skill -0.549, rastgele veto +0.11R > LLM +0.09R ve medyan 26.3 sn gecikme nedeniyle kapatıldı; istenirse panelden açılabilir).")
@@ -9169,6 +9225,31 @@ async def _forex_auto_paper_loop():
                 logger.debug("XAU_BB_H1 tarama hatası: %s", _xau_exc)
 
             candidates = _order_entry_arms(candidates, arm_rows)
+            # 2026-12-22 piyasa rejimi adaptif yönetimi (demo hesapta s3_highvol + 1.8 etkin):
+            # RADAR/S3 adayları kapanmış 5m mumlardan gelen rejime göre süzülür.
+            if _AUTO_SETTINGS.regime_adaptive_enabled and candidates:
+                from app import market_regime as _mr
+                candidates, _regime_blocked = apply_regime_adaptive_filter(
+                    candidates, policy_name=str(_AUTO_SETTINGS.regime_policy or "v1"),
+                    vol_ratio=float(_AUTO_SETTINGS.regime_vol_ratio or 0.0),
+                )
+                for _rb_c, _rb_d, _rb_i in _regime_blocked:
+                    _rb_sym = str(_rb_c.get("symbol", "")).upper()
+                    _rb_key = f"{_rb_sym}_regime_{_rb_d.get('arm', '')}"
+                    if now_ts - _LAST_CANDIDATE_LOG_TIME.get(_rb_key, 0.0) > 30.0:
+                        _LAST_CANDIDATE_LOG_TIME[_rb_key] = now_ts
+                        _rb_src = _rb_c.get("entry_source", "")
+                        _log_auto_decision(
+                            "GATE",
+                            f"[{_rb_c.get('display') or _rb_sym}][{strategy_display_label(_rb_src)}] "
+                            f"Piyasa rejimi {_mr.format_regime_turkish(_rb_d.get('regime'))} "
+                            f"(ADX {float((_rb_i or {}).get('adx') or 0.0):.1f}, ATR oranı "
+                            f"{float((_rb_i or {}).get('vol_ratio') or 0.0):.2f}) — "
+                            f"{_rb_d.get('arm')} bu rejimde kapalı. Giriş engellendi.",
+                            symbol=_rb_sym,
+                            strategy=strategy_name_for(_rb_src),
+                            strategy_label=strategy_display_label(_rb_src),
+                        )
             # Zaman tabanlı kol (2026-11-10): 01:00 UTC Tokyo sabahı drifti
             candidates = candidates + _tokyo_drift_candidates(ticks, now_ts)
 
@@ -10146,7 +10227,9 @@ async def _forex_auto_paper_loop():
 
                 active_bal = float(_MT5_STATE.get("account", {}).get("balance", _AUTO_STATE["balance"])) if _MT5_STATE.get("connected") else float(_AUTO_STATE["balance"])
                 sym_risk_pct = effective_risk_pct(sym, cand.get("entry_source", ""), _AUTO_SETTINGS)
-                risk_usd = active_bal * (sym_risk_pct / 100.0)
+                # 2026-12-22 rejim politikası lot çarpanı (varsayılan 1.0; politika kapalıyken daima 1.0)
+                _regime_risk_mult = max(0.0, float(cand.get("risk_mult", 1.0) if cand.get("risk_mult") is not None else 1.0))
+                risk_usd = active_bal * (sym_risk_pct / 100.0) * _regime_risk_mult
 
                 # Günlük Kâr Kilidi, Asya Seansı (00:00-06:59 UTC) ve Pre-NY Sabah Savunması (07:00-11:59 UTC)
                 curr_utc_hour = current_utc_hour
@@ -10697,6 +10780,26 @@ async def get_gate_snapshot(symbol: str):
     if cached is not None and now_ts - cached[0] < _GATE_SNAPSHOT_TTL:
         return cached[1]
     snap = get_symbol_gate_snapshot(app_sym, tick=_TICK_CACHE.get(app_sym), now_ts=now_ts)
+    # 2026-12-22: adaptif rejim durumu (canlı panel/debug görünürlüğü; public salt-okunur)
+    _ra: Dict[str, Any] = {
+        "enabled": bool(_AUTO_SETTINGS.regime_adaptive_enabled),
+        "policy": str(_AUTO_SETTINGS.regime_policy or "v1"),
+        "vol_ratio_high": float(_AUTO_SETTINGS.regime_vol_ratio or 0.0),
+    }
+    if _AUTO_SETTINGS.regime_adaptive_enabled:
+        try:
+            from app import market_regime as _mr
+            _rb_bars = _s3_bars_for(app_sym, "5m", limit=_mr.LOOKBACK) or []
+            _ri = _mr.compute_features(_rb_bars, vol_ratio_high=float(_AUTO_SETTINGS.regime_vol_ratio))
+            _ra.update({
+                "regime": _ri.get("regime"), "available": bool(_ri.get("available")),
+                "adx": _ri.get("adx"), "atr_ratio": _ri.get("vol_ratio"),
+                "reason": _ri.get("reason"),
+            })
+        except Exception as exc:  # noqa: BLE001 - salt-okunur panel alanı
+            _ra.update({"regime": "UNKNOWN", "available": False,
+                        "error": type(exc).__name__})
+    snap["regime_adaptive"] = _ra
     _GATE_SNAPSHOT_CACHE[app_sym] = (now_ts, snap)
     return snap
 

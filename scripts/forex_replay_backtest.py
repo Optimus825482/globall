@@ -286,6 +286,38 @@ TUN_LOSS_STREAK_CD = 300.0  # tetiklenince sembolün yeni giriş penceresi (sani
 # Mod kendi tetik şartını üretir; kapılar (EV/spread/korelasyon/seans) ve çıkış motoru
 # klasikle BİREBİR aynıdır — adil karşılaştırma. OLD defteri hep klasik kalır (referans).
 TUN_ENTRY_MODE = "classic"      # classic | london_breakout | pullback | donchian_adx
+# 2026-12-22 piyasa rejimi adaptif yönetimi: ortak `app.market_regime` kuralı.
+# Varsayılan KAPALI; --regime-tag yalnızca işlem kaydına rejim ekler,
+# --regime-adaptive RADAR/S3 adaylarını rejim politikasına göre süzer.
+TUN_REGIME_ADAPTIVE = False
+TUN_REGIME_TAG = False
+TUN_REGIME_POLICY = "v1"
+TUN_REGIME_VOL_RATIO = 0.0  # >0: HIGH_VOL ATR oranı eşiğini geçici olarak ez (0 = modül varsayılanı 1.5)
+_REGIME_CACHE: Dict[Tuple[str, int], Dict[str, Any]] = {}
+
+
+def _regime_info(sym: str, bars: List[Tuple], ci: int) -> Dict[str, Any]:
+    """Karar barına (ci-1, son kapanmış bar) kadar olan kapanmış mumlardan rejim.
+
+    `bars[:ci]` son kapanmış barı da içerir; gelecekteki mumlar görünmez.
+    Sonuç (sembol, bar) için önbelleklenir; adaptif kapı ve etiketleme aynı
+    değeri paylaşır.
+    """
+    key = (sym, int(ci))
+    hit = _REGIME_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        from backend.app import market_regime
+        closed = bars[:ci][-market_regime.LOOKBACK:]
+        kwargs = {}
+        if TUN_REGIME_VOL_RATIO > 0:
+            kwargs["vol_ratio_high"] = float(TUN_REGIME_VOL_RATIO)
+        info = market_regime.compute_features(closed, **kwargs)
+    except Exception:  # noqa: BLE001 - ölçüm eksikliği karar yolunu kesmesin
+        info = {"available": False, "regime": "UNKNOWN", "reason": "error"}
+    _REGIME_CACHE[key] = info
+    return info
 # 2026-10-12 ÇOKLU-KOL modu (canlı-parite): canlı motor aynı anda BİRDEN ÇOK kolu işletir
 # (S3 SuperTrend+RSI, London Breakout, EMA+ADX pullback, Donchian — bkz. forex.py canlı döngü).
 # Replay'in tek-değerli --entry-mode'u bunu temsil edemiyordu → canlı↔replay yürütme farkı.
@@ -1989,6 +2021,8 @@ class SimPos:
     time_stop_bars: int = 0     # >0: bu bar sayısı dolunca zorla kapat (Dalga-2 ORB/reopen/fix)
     cost_pips: float = 0.0      # maliyet duyarlı çıkış motoru için spread+komisyon
     entry_source: str = "classic"
+    entry_ts: float = 0.0
+    regime: str = ""
 
 
 class Book:
@@ -2136,6 +2170,8 @@ def open_position(cand: Dict, sl_pips: float, tp_pips: float, partial_pips: floa
         sl0_pips=float(sl_pips),
         time_stop_bars=int(cand.get("time_stop_bars", 0) or 0),
         entry_source=str(cand.get("entry_source") or "classic"),
+        entry_ts=float(cand.get("entry_ts") or 0.0),
+        regime=str(cand.get("regime") or ""),
     )
 
 
@@ -2430,6 +2466,7 @@ def close_position(book: Book, pos: SimPos, reason: str, exit_price: float, clos
         "pnl_usd": total, "reason": reason, "trail": pos.trail_active,
         "closed_ts": closed_ts, "opened_bar": pos.opened_bar,
         "entry_source": pos.entry_source,
+        "entry_ts": pos.entry_ts, "regime": pos.regime,
     })
     return total
 
@@ -3739,6 +3776,12 @@ def run_replay(data: Dict[str, List[Tuple]], days: int, entry_start_ts: Optional
                         return
                     adx_halflot = False
                     score_half_flag = False
+                    # Piyasa rejimi yalnızca NEW defteri için ve yalnızca bayrak açıkken
+                    # hesaplanır: kapanmış barlar (bars[:ci]) → ortak market_regime kuralı.
+                    regime_now = ""
+                    regime_risk_mult = 1.0
+                    if vname == "NEW" and (TUN_REGIME_ADAPTIVE or TUN_REGIME_TAG):
+                        regime_now = str(_regime_info(sym, bars, ci).get("regime") or "UNKNOWN")
                     if replace_symbol:
                         candidates[vname] = [c for c in candidates[vname]
                                              if str(c.get("symbol", "")).upper() != sym.upper()]
@@ -3751,7 +3794,19 @@ def run_replay(data: Dict[str, List[Tuple]], days: int, entry_start_ts: Optional
                             "exits": mode_exits, "adx_halflot": adx_halflot, "score_halflot": score_half_flag,
                             "entry_source": entry_source,
                             "time_stop_bars": int(mode_tsb or 0),
+                            "entry_ts": ts, "regime": regime_now, "risk_mult": regime_risk_mult,
                         }
+
+                    # 2026-12-22 PİYASA REJİMİ ADAPTİF KAPISI (varsayılan kapalı).
+                    # Canlı motordaki aynı `adaptive_decision` politikasını uygular.
+                    if vname == "NEW" and TUN_REGIME_ADAPTIVE:
+                        from backend.app import market_regime as _mr
+                        _dec = _mr.adaptive_decision(entry_source, regime_now,
+                                                     policy_name=TUN_REGIME_POLICY)
+                        if not _dec["allow"]:
+                            blocked_events.append(("REJIM", cand("REJIM")))
+                            return
+                        regime_risk_mult = float(_dec.get("risk_mult", 1.0) or 1.0)
 
                     # ---- Kapı zinciri (NEW: yeni kapılar da devrede; OLD: yalnız ortak kapılar) ----
                     if vname == "NEW" and TUN_COMBINED:
@@ -4593,6 +4648,14 @@ def main():
     parser.add_argument("--no-quality-gate", action="store_true", help="Varlik kalitesi kalkanini devre disi birak")
     parser.add_argument("--no-session-filter", action="store_true", help="Seans penceresi filtresini devre disi birak")
     parser.add_argument("--tag", default="")
+    parser.add_argument("--regime-tag", action="store_true",
+                        help="2026-12-22: işlem kaydına kapanmış mumlardan hesaplanan piyasa rejimini ekle (davranışı değiştirmez)")
+    parser.add_argument("--regime-adaptive", action="store_true",
+                        help="2026-12-22: RADAR/S3 adaylarını `app.market_regime` adaptif politikasıyla süz/ölçekle (varsayılan kapalı)")
+    parser.add_argument("--regime-policy", default="v1", choices=["v1", "highvol_only", "s3_highvol"],
+                        help="Adaptif rejim politikası (v1: RADAR yalnız TREND, S3 TREND+RANGE; highvol_only: yalnız HIGH_VOL kapat; s3_highvol: yalnız S3'ü HIGH_VOL'da kapat)")
+    parser.add_argument("--regime-vol-ratio", type=float, default=0.0,
+                        help="HIGH_VOL için ATR(14)/ATR(100) eşiği (0 = modül varsayılanı 1.5; daha dar filtre için örn. 1.8/2.0)")
     args = parser.parse_args()
 
     # Spread profili (--spread-profile): {"symbols": {"EURUSD": {"avg_pips": 1.2, "hour_pips": {...}}}} → {SYM: avg_pips}
@@ -4649,7 +4712,13 @@ def main():
         print(f"[KONFIG] Bar zaman dilimi: {FETCH_INTERVAL}")
 
     global TUN_ENTRY_MODE, TUN_LB_BOX_END_H, TUN_LB_ENTRY_END_H, TUN_LB_SL_BOX_FRAC, TUN_LB_TP_R, TUN_LB_MIN_BOX_ATR
+    global TUN_REGIME_ADAPTIVE, TUN_REGIME_TAG, TUN_REGIME_POLICY, TUN_REGIME_VOL_RATIO
     TUN_ENTRY_MODE = args.entry_mode
+    TUN_REGIME_ADAPTIVE = bool(args.regime_adaptive)
+    TUN_REGIME_TAG = bool(args.regime_tag or args.regime_adaptive)
+    TUN_REGIME_POLICY = str(args.regime_policy or "v1")
+    TUN_REGIME_VOL_RATIO = float(args.regime_vol_ratio or 0.0)
+    _REGIME_CACHE.clear()
     TUN_LB_BOX_END_H = args.lb_box_end
     TUN_LB_ENTRY_END_H = args.lb_entry_end
     TUN_LB_SL_BOX_FRAC = args.lb_sl_frac
