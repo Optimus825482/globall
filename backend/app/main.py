@@ -1268,10 +1268,21 @@ async def startup_services():
     _start_background(periodic_opportunity_scan_loop, "periodic-opportunity-scan")
 
 async def forex_auto_paper_start_loop():
-    """Forex Otonom Scalper motorunu arka planda başlat."""
+    """Forex Otonom Scalper motorunu arka planda başlat.
+
+    2026-12-22: `auto_start_engine=True` iken demo/paper motoru restart sonrası
+    otomatik devam eder (kullanıcı talebiyle demo hesap aktif). False ise eski
+    davranış: manuel toggle beklenir.
+    """
     try:
         forex_routes.start_forex_auto_paper()
-        logger.info("[ForexAutoPaper] hazır, otomatik giriş için kullanıcı onayı bekleniyor.")
+        if bool(getattr(forex_routes._AUTO_SETTINGS, "auto_start_engine", False)):
+            await forex_routes.toggle_forex_auto_paper(
+                forex_routes.ToggleAutoPaperRequest(enabled=True)
+            )
+            logger.info("[ForexAutoPaper] otomatik başlatıldı (auto_start_engine=True).")
+        else:
+            logger.info("[ForexAutoPaper] hazır, otomatik giriş için kullanıcı onayı bekleniyor.")
     except Exception as exc:
         logger.error("[ForexAutoPaper] motor başlatılamadı: %s", exc)
 
