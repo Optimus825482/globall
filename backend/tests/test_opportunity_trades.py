@@ -236,9 +236,9 @@ def released(yon, dakika=-20, stars=3, title="ABD CPI"):
 
 
 def test_released_data_supporting_direction_allows_and_relaxes_score():
-    weak = analysis(score=2.1)                                # tek başına eşik (2.5) altı
+    weak = analysis(score=1.6)                                # tek başına eşik (2.0) altı
     assert "sinyal gücü" in plan(weak)["reason"]
-    v = plan(weak, cal=released({"XAUUSD": +1}))              # veri BUY'ı destekliyor → eşik 2.0
+    v = plan(weak, cal=released({"XAUUSD": +1}))              # veri BUY'ı destekliyor → eşik 1.5
     assert v["ok"] and "haber DESTEKLİYOR" in v["plan"]["note"] and v["plan"]["news"]["verdict"] == "supports"
 
 
@@ -344,8 +344,9 @@ def test_parse_open_request_rejects_questions_and_ambiguity(text):
 
 
 def test_explicit_plan_uses_lower_score_and_skips_tradingview_gate():
-    weak = analysis(score=-2.0, bias="SELL", levels={"resistances": [], "supports": []})
-    assert not ot.plan_trade(weak, SCAN, None, 0.1)["ok"]                                   # normal kapı: 2.0 < 2.5
+    weak = analysis(score=-1.9, bias="SELL", levels={"resistances": [], "supports": []})
+    scan_sell = {**SCAN, "direction": "SELL", "average": -0.6}
+    assert "sinyal gücü" in ot.plan_trade(weak, scan_sell, None, 0.1)["reason"]              # normal kapı: 1.9 < 2.0
     v = ot.plan_trade(weak, None, None, 0.1, explicit=True)
     assert v["ok"] and v["plan"]["direction"] == "SELL" and "Kullanıcı komutuyla" in v["plan"]["note"]
     assert not ot.plan_trade(analysis(score=1.0, bias="SELL"), None, None, 0.1, explicit=True)["ok"]   # 1.0 < 1.5

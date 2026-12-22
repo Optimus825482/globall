@@ -6148,7 +6148,11 @@ def _apply_canli_sabitler(settings: "ForexAutoPaperSettings") -> "ForexAutoPaper
     settings.fvg_pullback_enabled = CANLI_FVG_ENABLED
     if not settings.fvg_symbols:
         settings.fvg_symbols = list(CANLI_FVG_SYMBOLS)
-    settings.risk_gate_mode = "enforce"
+    # Eşikler kaynaksız başlangıç değerleri (bkz. portfolio_risk.py): kalibre
+    # edilene kadar canlıda yalnız gölge modda çalışır. Eski persist edilmiş
+    # "enforce" değeri gölgeye indirilir; kullanıcının açık "off" seçimi korunur.
+    if settings.risk_gate_mode == "enforce":
+        settings.risk_gate_mode = "shadow"
     settings.correlation_guard = True
     return settings
 
@@ -6200,7 +6204,7 @@ class ForexAutoPaperSettings(BaseModel):
     llm_review_fail_open: bool = Field(False, description="LLM yanıt vermez/yavaşsa/bozuksa: False (VARSAYILAN, 2026-11-09) = işlem AÇILMAZ · True = işlem yine açılır (eski davranış). Ölçüm (517 karar): hatalı kararların gölge sonucu -0.17 R, hatasız kararlarınki +0.07 R → hata durumunda işlem açmak kaybettiriyor. Hata oranı %16, medyan gecikme 26 sn.")
     llm_review_min_confidence: int = Field(55, ge=0, le=100, description="Onay için LLM'in minimum güven puanı (altındaki onaylar da engellenir)")
     llm_review_timeout_sec: float = Field(45.0, ge=3.0, le=90.0, description="LLM incelemesi için en fazla bekleme (sn); düşünen modeller 10-35 sn sürebilir (ölçülen p90 ≈ 27 sn). Yedek model varsa bütçenin %75'i ana modele gider (45 sn'de 33.75 sn). Aşılırsa fail-open/closed kuralı uygulanır")
-    risk_gate_mode: str = Field("enforce", pattern="^(off|shadow|enforce)$", description="Portföy risk kapısı: off · shadow (yalnız günlüğe 'engellerdi' yazar) · enforce (varsayılan: engeller + drawdown çarpanını uygular)")
+    risk_gate_mode: str = Field("shadow", pattern="^(off|shadow|enforce)$", description="Portföy risk kapısı: off · shadow (varsayılan: yalnız günlüğe 'engellerdi' yazar) · enforce (eşikler kalibre edilene kadar canlıda gölgeye indirilir)")
     risk_kill_switch: bool = Field(False, description="KILL SWITCH: açıkken mod ne olursa olsun yeni giriş (motor ve fırsat taraması) engellenir. Açık pozisyonlara dokunmaz.")
     risk_heat_limit_pct: float = Field(12.0, ge=0.5, le=50.0, description="Toplam açık risk (stop'a kadar) / özsermaye sınırı (%). Araştırma başlangıç değeri 3-6; kaynaksız, önce gölgede kalibre edin.")
     risk_usd_net_limit_pct: float = Field(6.0, ge=0.5, le=50.0, description="Net USD yönlü risk sınırı (özsermaye %): aynı yönde USD maruziyeti yığılmasını sınırlar")

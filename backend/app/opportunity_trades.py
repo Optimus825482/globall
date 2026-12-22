@@ -81,7 +81,7 @@ SL_ATR_MULT = 1.5                  # stop = 15 dk ATR × 1.5 (scalping nefes pay
 RR = 2.0                           # hedef = stop × 2.0 (1.5R %65 kısmi TP + %35 runner ile uyumlu)
 MIN_AGREEMENT = 0.75               # TradingView zaman dilimi uyumu
 MIN_TV_AVG = 0.25                  # TradingView ağırlıklı reytingin mutlak değeri
-MIN_OWN_SCORE = 2.5                # kendi analiz puanımızın mutlak değeri
+MIN_OWN_SCORE = 2.0                # kendi analiz puanımızın mutlak değeri (analyze_symbol bias eşiğiyle aynı: ±2.0)
 MIN_EXPLICIT_SCORE = 1.5           # kullanıcı sohbette AÇIKÇA emir isterse (yön teknikle aynı olmalı) daha düşük puan yeter
 MAX_OWN_SCORE = 5.0                # forex_research.analyze_symbol skor tavanı (-5..+5 ölçeği)
 BULL_TRAP_SCORE = MAX_OWN_SCORE * 0.88  # aşırı yükseliş eşiği (tavanın %88'i = 4.4)
