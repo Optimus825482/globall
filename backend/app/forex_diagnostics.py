@@ -45,10 +45,6 @@ def _fetch_db_forensics(start_ts: Optional[float], end_ts: Optional[float], limi
     lim = max(1, min(500, int(limit)))
     since_ts = float(start_ts) if start_ts is not None else (time.time() - 86400.0)
 
-    risk_gate_rows = _query_db_rows(
-        "SELECT * FROM risk_gate_log WHERE ts >= ? ORDER BY ts DESC LIMIT ?",
-        (since_ts, lim),
-    )
     supervisor_rows = _query_db_rows(
         "SELECT * FROM position_supervisor_log WHERE ts >= ? ORDER BY ts DESC LIMIT ?",
         (since_ts, lim),
@@ -62,7 +58,6 @@ def _fetch_db_forensics(start_ts: Optional[float], end_ts: Optional[float], limi
         (since_ts, lim),
     )
     return {
-        "risk_gate_log": risk_gate_rows,
         "position_supervisor_log": supervisor_rows,
         "position_reflections": reflection_rows,
         "position_excursions": excursion_rows,
@@ -326,7 +321,6 @@ def build_today_audit(
                 "risk_gold_pct": getattr(settings, "risk_gold_pct", None),
                 "risk_index_pct": getattr(settings, "risk_index_pct", None),
                 "risk_crypto_pct": getattr(settings, "risk_crypto_pct", None),
-                "risk_gate_mode": getattr(settings, "risk_gate_mode", None),
                 "proof_scope_enabled": getattr(settings, "proof_scope_enabled", None),
                 "max_open_positions": getattr(settings, "max_open_positions", None),
                 "dxy_filter_enabled": getattr(settings, "dxy_filter_enabled", None),
@@ -377,10 +371,6 @@ def build_tearsheet_report(
 def build_scans_report(fx: Any, limit: int = 100) -> Dict[str, Any]:
     scans = _build_scans_snapshot(fx)
     since_ts = time.time() - 86400.0
-    scans["risk_gate_log"] = _query_db_rows(
-        "SELECT * FROM risk_gate_log WHERE ts >= ? ORDER BY ts DESC LIMIT ?",
-        (since_ts, max(1, min(300, int(limit)))),
-    )
     return scans
 
 

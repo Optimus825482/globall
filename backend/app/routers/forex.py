@@ -960,48 +960,13 @@ def _scan_lot_size(sym: str, sl_pips: float, balance: float, pip_val: float) -> 
 
 
 def scan_lot_estimate(sym: str, sl_pips: float) -> Optional[float]:
-    """Risk kapısı için: bu işlemin lotu ne olurdu (hesap bağlı değilse None)."""
+    """Bu işlemin lot tahmini (hesap bağlı değilse None)."""
     acct = (_MT5_STATE.get("account") or {})
     balance = float(acct.get("balance") or 0.0)
     pip_val = float(get_symbol_trading_specs(sym).get("pip_val") or 0.0)
     if balance <= 0 or pip_val <= 0 or sl_pips <= 0:
         return None
     return _scan_lot_size(sym, sl_pips, balance, pip_val)[0]
-
-
-async def check_automatic_entry_risk(context: Dict[str, Any]) -> Dict[str, Any]:
-    from app import portfolio_risk
-
-    settings = _AUTO_SETTINGS
-    enforce = settings.risk_gate_mode == "enforce"
-    reason = None
-    if settings.risk_kill_switch:
-        reason = "Portföy acil giriş kilidi açık"
-    else:
-        try:
-            if enforce:
-                account = _MT5_STATE.get("account") or {}
-                equity = float(account.get("equity") or 0)
-                if (not math.isfinite(equity) or equity <= 0
-                        or not _MT5_STATE.get("connected") or not _MT5_STATE.get("positions_valid", False)
-                        or time.time() - float(_MT5_STATE.get("last_ping") or 0) > 10):
-                    raise ValueError("güncel özsermaye yok")
-                if not math.isfinite(float(context["lots"])) or float(context["lots"]) <= 0:
-                    raise ValueError("geçerli risk hacmi yok")
-            decision = await asyncio.wait_for(portfolio_risk.check_entry(context, settings), timeout=5.0)
-            if (not isinstance(decision["blocked"], bool)
-                    or (enforce and decision["enforced"] is not True)
-                    or not isinstance(decision["mult"], (float, int))
-                    or not 0 <= decision["mult"] <= 1
-                    or not isinstance(decision["reasons"], list)
-                    or any(not isinstance(row.get("text"), str) for row in decision["reasons"])):
-                raise ValueError("geçersiz risk kararı")
-            return decision
-        except Exception:
-            logger.warning("Portföy risk kararı alınamadı (%s)", context.get("symbol"), exc_info=True)
-            reason = "Portföy risk kararı alınamadı"
-    return {"blocked": enforce or settings.risk_kill_switch, "enforced": enforce, "mult": 1.0,
-            "reasons": [{"text": reason}], "mode": settings.risk_gate_mode}
 
 
 async def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: float, atr_pips: float,
@@ -1015,8 +980,6 @@ async def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: 
     varsa açılmaz, lot bakiyenin %`SCAN_RISK_PCT`'ine göre ve motorun kategori tavanlarıyla sınırlı.
     """
     st = _MT5_STATE
-    if _AUTO_SETTINGS.risk_kill_switch:
-        return {"ok": False, "reason": "Portföy acil giriş kilidi açık"}
     if not st.get("connected"):
         return {"ok": False, "reason": "MT5 köprüsü bağlı değil"}
     acct = st.get("account") or {}
@@ -1083,24 +1046,10 @@ async def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: 
 
     settings = _AUTO_SETTINGS
     generation = st.get("generation")
-    gate = await check_automatic_entry_risk({
-        "symbol": sym, "direction": direction, "lots": lots, "sl_pips": sl_pips,
-        "pip_size": spec["pip_size"], "pip_val": pip_val,
-        "entry_price": _LIVE_PRICES_CACHE.get(key),
-        "spread_pips": _LIVE_SPREAD_PIPS.get(key, 0.0),
-    })
-    if gate["blocked"]:
-        return {"ok": False, "reason": "portföy risk kapısı: " + "; ".join(
-            r["text"] for r in gate["reasons"][:2]
-        )}
-    if gate["enforced"]:
-        lots = math.floor(lots * float(gate["mult"]) * 100 + 1e-9) / 100.0
-        if lots <= 0:
-            return {"ok": False, "reason": "risk çarpanı sonrası lot minimumun altında"}
-    if (settings is not _AUTO_SETTINGS or generation != st.get("generation") or _AUTO_SETTINGS.risk_kill_switch
+    if (settings is not _AUTO_SETTINGS or generation != st.get("generation")
             or not st.get("connected") or not st.get("auto_trade")
             or st.get("account") != acct or list(st.get("open_positions") or []) != opens):
-        return {"ok": False, "reason": "risk değerlendirmesi sırasında hesap veya ayarlar değişti"}
+        return {"ok": False, "reason": "emir haz?rl??? s?ras?nda hesap veya ayarlar de?i?ti"}
     if any(c.get("action") == "OPEN_ORDER" and canonical_symbol(str(c.get("symbol", ""))) == key
            for c in (st.get("pending_commands") or [])):
         return {"ok": False, "reason": "bu sembol için bekleyen açılış emri zaten kuyrukta"}
@@ -6148,11 +6097,6 @@ def _apply_canli_sabitler(settings: "ForexAutoPaperSettings") -> "ForexAutoPaper
     settings.fvg_pullback_enabled = CANLI_FVG_ENABLED
     if not settings.fvg_symbols:
         settings.fvg_symbols = list(CANLI_FVG_SYMBOLS)
-    # Eşikler kaynaksız başlangıç değerleri (bkz. portfolio_risk.py): kalibre
-    # edilene kadar canlıda yalnız gölge modda çalışır. Eski persist edilmiş
-    # "enforce" değeri gölgeye indirilir; kullanıcının açık "off" seçimi korunur.
-    if settings.risk_gate_mode == "enforce":
-        settings.risk_gate_mode = "shadow"
     settings.correlation_guard = True
     return settings
 
@@ -6204,28 +6148,6 @@ class ForexAutoPaperSettings(BaseModel):
     llm_review_fail_open: bool = Field(False, description="LLM yanıt vermez/yavaşsa/bozuksa: False (VARSAYILAN, 2026-11-09) = işlem AÇILMAZ · True = işlem yine açılır (eski davranış). Ölçüm (517 karar): hatalı kararların gölge sonucu -0.17 R, hatasız kararlarınki +0.07 R → hata durumunda işlem açmak kaybettiriyor. Hata oranı %16, medyan gecikme 26 sn.")
     llm_review_min_confidence: int = Field(55, ge=0, le=100, description="Onay için LLM'in minimum güven puanı (altındaki onaylar da engellenir)")
     llm_review_timeout_sec: float = Field(45.0, ge=3.0, le=90.0, description="LLM incelemesi için en fazla bekleme (sn); düşünen modeller 10-35 sn sürebilir (ölçülen p90 ≈ 27 sn). Yedek model varsa bütçenin %75'i ana modele gider (45 sn'de 33.75 sn). Aşılırsa fail-open/closed kuralı uygulanır")
-    risk_gate_mode: str = Field("shadow", pattern="^(off|shadow|enforce)$", description="Portföy risk kapısı: off · shadow (varsayılan: yalnız günlüğe 'engellerdi' yazar) · enforce (eşikler kalibre edilene kadar canlıda gölgeye indirilir)")
-    risk_kill_switch: bool = Field(False, description="KILL SWITCH: açıkken mod ne olursa olsun yeni giriş (motor ve fırsat taraması) engellenir. Açık pozisyonlara dokunmaz.")
-    risk_heat_limit_pct: float = Field(12.0, ge=0.5, le=50.0, description="Toplam açık risk (stop'a kadar) / özsermaye sınırı (%). Araştırma başlangıç değeri 3-6; kaynaksız, önce gölgede kalibre edin.")
-    risk_usd_net_limit_pct: float = Field(6.0, ge=0.5, le=50.0, description="Net USD yönlü risk sınırı (özsermaye %): aynı yönde USD maruziyeti yığılmasını sınırlar")
-    risk_daily_loss_pct: float = Field(5.0, ge=0.5, le=50.0, description="Günlük kayıp limiti (özsermaye %): aşılınca yeni giriş yok")
-    risk_weekly_loss_pct: float = Field(6.0, ge=1.0, le=80.0, description="Haftalık kayıp limiti (özsermaye %)")
-    risk_kill_dd_pct: float = Field(12.0, ge=3.0, le=90.0, description="Tepeden düşüş bu eşikte otomatik durdurma (30 günlük kayan tepe). Kademeler: %3→×0.75, %5→×0.5, %8→×0.25")
-    risk_cost_r_max: float = Field(0.25, ge=0.02, le=2.0, description="Maliyet-R tavanı: (spread + komisyon) / stop mesafesi")
-    risk_stop_spread_mult: float = Field(8.0, ge=1.0, le=50.0, description="Stop mesafesi en az bu kat × spread olmalı")
-    risk_swap_cost_enabled: bool = Field(
-        True,
-        description="TAŞIMA (SWAP) maliyetini `cost_r`'ye ekle (2026-11-10). Ölçüm: GBPJPY kısa "
-                    "-2.29 pip/gün = 20p stop'un %11'i, uzun +1.14 pip/gün KREDİ; USDJPY uzun "
-                    "+0.83. Sunucu saati UTC+2 → rollover **22:00 UTC**. Swap oranları köprüden "
-                    "(`symbol_info().swap_long/short`, POINTS modu, 1 pip = 10 points) gelir.")
-    risk_swap_hold_hours: float = Field(
-        4.0, ge=0.0, le=72.0, description="Taşıma beklentisi için varsayılan tutuş süresi (saat). "
-                                          "P(rollover) = tutuş/24 ile çarpılır.")
-    risk_swap_veto_pips: float = Field(
-        0.5, ge=0.0, le=20.0, description="Yön aleyhine beklenen taşıma bu eşiği (pip) aşarsa "
-                                          "giriş engellenir (0 = veto kapalı).")
-    risk_block_losing_adds: bool = Field(True, description="Zarardaki aynı yönlü pozisyona ekleme (ortalama düşürme) yasak")
     position_supervisor_mode: str = Field("act", pattern="^(off|log|act)$", description="Açık pozisyon gözetimi: off · log (öneriyi günlüğe yazar) · act (varsayılan: olay öncesi başabaş/risk azaltma, hafta sonu kapama ve AI Pozisyon Doktoru komutlarını uygular)")
     position_supervisor_llm_enabled: bool = Field(True, description="Olay-tetikli AI Pozisyon Doktoru: tez kırılımı/rejim değişimi olunca açık pozisyonu LLM ile yeniden değerlendirir")
     position_supervisor_llm_cooldown_min: int = Field(15, ge=5, le=120, description="Aynı bilet için AI Pozisyon Doktoru soğuma süresi (dakika)")
@@ -6822,7 +6744,7 @@ def _enqueue_mt5(cmd):
         raise HTTPException(409, "MT5 hesabı doğrulanmadı.")
     opening = cmd["action"] == "OPEN_ORDER"
     origin = cmd.setdefault("origin", "auto")
-    if opening and (st.get("emergency") or _AUTO_SETTINGS.risk_kill_switch
+    if opening and (st.get("emergency")
                     or not st.get("positions_valid", True)
                     or (origin != "manual" and not st.get("auto_trade"))):
         raise HTTPException(409, "Yeni girişler kilitli veya pozisyon verisi geçersiz.")
@@ -6849,7 +6771,7 @@ def _dispatchable_commands(req, now):
             return True
         if c["action"] != "OPEN_ORDER":
             return False
-        return (c.get("generation") != st["generation"] or _AUTO_SETTINGS.risk_kill_switch
+        return (c.get("generation") != st["generation"]
                 or st["emergency"] or (c.get("origin") != "manual" and not st["auto_trade"]))
     _discard_commands(invalid)
     return [c for c in st["pending_commands"] if c.get("account_login") == login
@@ -10382,8 +10304,8 @@ async def _forex_auto_paper_loop():
 
                 # 8b1. SEMBOL KORUMASI (2026-11-09): ölçümle kanıtlanmış zarar ettiren
                 # paritelerde işlem açılmaz. Kara liste ayardan gelir (varsayılan AUD
-                # kümesi; t=-4.12, n=19). Risk kapısından ÖNCE çalışır: boşa LLM/risk
-                # çağrısı ve boşa gecikme olmasın.
+                # kümesi; t=-4.12, n=19). Risk normalizasyonundan ÖNCE çalışır: boşa
+                # LLM/risk çağrısı ve boşa gecikme olmasın.
                 _blocked_syms = {str(x).strip().upper() for x in (_AUTO_SETTINGS.blocked_symbols or [])}
                 if sym in _blocked_syms:
                     if now_ts - _LAST_CANDIDATE_LOG_TIME.get(f"{sym}_blocked", 0) > 300.0:
@@ -10443,42 +10365,6 @@ async def _forex_auto_paper_loop():
                     except Exception as _ab_exc:  # noqa: BLE001 - kapı kendi hatasıyla ticareti durdurmasın
                         logger.debug("kanıt kapısı atlandı (%s): %s", sym, _ab_exc)
 
-                # 8b2. Portföy risk kapısı (deterministik, LLM'den bağımsız; araştırma Alan 3 + kart 2.4/1.6).
-                # shadow modda yalnız günlüğe "engellerdi" yazar; enforce modda engeller / lotu drawdown çarpanıyla küçültür.
-                _risk_settings = _AUTO_SETTINGS
-                _risk_account_login = (_MT5_STATE.get("account") or {}).get("login")
-                _risk_generation = _MT5_STATE.get("generation")
-                try:
-                    from app import portfolio_risk as _pr
-                    _rg = await check_automatic_entry_risk({
-                        "symbol": sym, "direction": direction, "lots": mt5_lots, "sl_pips": sl_pips,
-                        "spread_pips": float(cand.get("spread_pips", 0.0) or 0.0), "pip_size": spec["pip_size"],
-                        "pip_val": pip_val, "comm_per_lot": comm_per_lot, "entry_price": entry_p,
-                        # TAŞIMA: köprünün sembol kataloğundan (yoksa None → kapı uydurmaz)
-                        "swap_long_pips": (_MT5_STATE.get("swaps") or {}).get(sym, {}).get("long"),
-                        "swap_short_pips": (_MT5_STATE.get("swaps") or {}).get(sym, {}).get("short"),
-                    })
-                except Exception as exc:
-                    logger.warning("Risk kapısı çağrısı çöktü (%s): %s", sym, exc)
-                    if _AUTO_SETTINGS.risk_gate_mode == "enforce" or _AUTO_SETTINGS.risk_kill_switch:
-                        continue
-                    _rg = None
-                if _rg and _rg["blocked"]:
-                    if now_ts - _LAST_CANDIDATE_LOG_TIME.get(f"{sym}_riskgate", 0) > 60.0:
-                        _LAST_CANDIDATE_LOG_TIME[f"{sym}_riskgate"] = now_ts
-                        _log_auto_decision(
-                            "GATE",
-                            f"[{cand['display']}][{_c_strat_lbl}] 🛡️ Portföy risk kapısı: " + "; ".join(r["text"] for r in _rg["reasons"][:3]),
-                            symbol=sym, strategy=_c_strat, strategy_label=_c_strat_lbl,
-                            metadata={"risk_gate": _rg["reasons"], "mode": _rg["mode"]},
-                        )
-                    continue
-                if _rg and _rg["enforced"] and _rg["mult"] < 1.0:
-                    original_lots = mt5_lots
-                    mt5_lots = _pr.adjust_lots(mt5_lots, _rg["mult"])
-                    if mt5_lots <= 0 or mt5_lots > original_lots * _rg["mult"] + 1e-9:
-                        continue
-
                 # 8c. LLM Trader İncelemesi (ayarlardan açılır): açılıştan ÖNCE ikinci görüş.
                 # VETO modunda karar engelleyici olduğu için beklenir (aday başına en fazla
                 # `llm_review_timeout_sec`); DANIŞMAN modunda karar bloğu yok → girişi bekletmez,
@@ -10528,10 +10414,7 @@ async def _forex_auto_paper_loop():
                                 )
                             continue
 
-                if (_AUTO_SETTINGS.risk_kill_switch or _risk_settings is not _AUTO_SETTINGS
-                        or _risk_account_login != (_MT5_STATE.get("account") or {}).get("login")
-                        or _risk_generation != _MT5_STATE.get("generation")
-                        or _entry_indicator_bar_stale(sym, time.time())):
+                if _entry_indicator_bar_stale(sym, time.time()):
                     continue
                 # IC Markets MT5 bağlıysa doğrudan MT5 emir kuyruğuna ekle
                 if _MT5_STATE.get("connected") and _MT5_STATE.get("auto_trade"):
@@ -11107,8 +10990,6 @@ async def update_forex_auto_paper_settings(payload: Union[ForexAutoPaperSettings
     if persisted is False:
         raise HTTPException(status_code=503, detail="Ayarlar diske yazılamadı. Önceki ayarlar geçerli.")
     _AUTO_SETTINGS = new_settings
-    if new_settings.risk_kill_switch:
-        _block_entries()
 
     _log_auto_decision(
         "SYSTEM",

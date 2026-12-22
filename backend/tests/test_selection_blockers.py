@@ -50,12 +50,6 @@ def test_gate_snapshot_scope_respects_blocked_symbol(monkeypatch):
     assert "kara liste" in scope["detail"].lower()
 
 
-def test_risk_gate_defaults_to_shadow_and_downgrades_persisted_enforce():
-    assert fx.ForexAutoPaperSettings().risk_gate_mode == "shadow"
-    assert fx.merge_settings_payload({"risk_gate_mode": "enforce"}).risk_gate_mode == "shadow"
-    assert fx.merge_settings_payload({"risk_gate_mode": "off"}).risk_gate_mode == "off"
-
-
 def test_llm_review_primary_budget_covers_measured_latency(monkeypatch):
     fb = {"provider": {}, "model": {"name": "yedek"}, "skills": []}
 

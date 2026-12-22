@@ -72,11 +72,10 @@ class TestChannelConfoundLesson(unittest.TestCase):
 
 
 class TestWiring(unittest.TestCase):
-    def test_guard_precedes_risk_gate(self):
+    def test_guard_precedes_llm_review(self):
         i_guard = SRC.index("8b1. SEMBOL KORUMASI")
-        i_risk = SRC.index("8b2. Portföy risk kapısı")
-        self.assertLess(i_guard, i_risk, "sembol koruması risk kapısından ÖNCE olmalı")
-
+        i_llm = SRC.index("8c. LLM Trader")
+        self.assertLess(i_guard, i_llm)
     def test_guard_continues_loop(self):
         i = SRC.index("8b1. SEMBOL KORUMASI")
         block = SRC[i:i + 2500]

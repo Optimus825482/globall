@@ -97,7 +97,6 @@ def mt5(monkeypatch):
     logs = []
     monkeypatch.setattr(fx, "_log_auto_decision", lambda *a, **k: logs.append((a, k)))
     monkeypatch.setattr(fx._AUTO_SETTINGS, "max_open_positions", 20, raising=False)
-    monkeypatch.setattr(fx._AUTO_SETTINGS, "risk_gate_mode", "off")
     state["logs"] = logs
     return state
 
@@ -161,7 +160,6 @@ def _patch_open(monkeypatch, ok=True, reason="x"):
 
     monkeypatch.setattr(fx, "open_scan_position", fake_open)
     monkeypatch.setattr(fx, "get_symbol_trading_specs", lambda sym, **k: {"pip_size": 0.1, "pip_val": 10.0})
-    monkeypatch.setattr(fx._AUTO_SETTINGS, "risk_gate_mode", "shadow")
     ot._last_open.clear()
     return calls
 
@@ -652,7 +650,6 @@ def test_kalman_and_hmm_soft_scaling_and_hard_veto(monkeypatch):
     monkeypatch.setattr(fx, "open_scan_position", fake_open)
     monkeypatch.setattr(fx, "get_symbol_trading_specs", lambda sym, **k: {"pip_size": 0.1, "pip_val": 10.0})
     monkeypatch.setattr(fx, "_LIVE_SPREAD_PIPS", {})
-    monkeypatch.setattr(fx._AUTO_SETTINGS, "risk_gate_mode", "shadow")
     monkeypatch.setattr(fx._AUTO_SETTINGS, "dxy_filter_enabled", False, raising=False)
     monkeypatch.setattr(fx._AUTO_SETTINGS, "correlation_guard", False, raising=False)
     monkeypatch.setattr(daily_bias_filter, "get_daily_bias", lambda *a, **k: {"bias": "NEUTRAL"})

@@ -8,7 +8,7 @@ import { usePolling } from "../../lib/usePolling";
  * Raporlar > Gölge Modlar (2026-11-09).
  *
  * Sistemde kararı DEĞİŞTİRMEDEN ölçüm yapan mekanizmalar tek ekranda:
- * LLM karar gölgesi, ML kalibrasyonu, geometri gölgesi, portföy risk kapısı,
+ * LLM karar gölgesi, ML kalibrasyonu, geometri gölgesi, Forex ML skoru,
  * kanıt kapısı (Wilson). Her satır: mod, örnek ilerlemesi (n/needed), ne ölçtüğü
  * ve notu. Hiçbir sayı uydurulmaz — veri yoksa `—` görünür.
  */

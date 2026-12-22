@@ -226,10 +226,10 @@ class TestEvidenceGateP2(unittest.TestCase):
         src = (ROOT / "app" / "routers" / "forex.py").read_text(encoding="utf-8")
         i_guard = src.index("8b1. SEMBOL KORUMASI")
         i_gate = src.index("8b1b. KANIT KAPISI")
-        i_risk = src.index("8b2. Portföy risk kapısı")
+        i_llm = src.index("8c. LLM Trader")
         self.assertLess(i_guard, i_gate)
-        self.assertLess(i_gate, i_risk, "kanıt kapısı risk kapısından ÖNCE olmalı")
-        block = src[i_gate:i_risk]
+        self.assertLess(i_gate, i_llm, "kanıt kapısı LLM incelemesinden ÖNCE olmalı")
+        block = src[i_gate:i_llm]
         self.assertIn('if _abst_mode == "enforce":', block)
         self.assertIn("GÖLGE: engellemedi", block)
 

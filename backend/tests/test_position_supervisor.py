@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 import pytest
 
 from app import position_supervisor as ps
-from app.routers.portfolio_risk import summarize_gate_log
 
 
 def ts(y, m, d, h=0, mi=0):
@@ -139,15 +138,6 @@ def test_excursion_stats_winners_mae_and_time_to_mfe():
     assert s["winner_mae_p80_pips"] == 9 and s["suggested_time_stop_minutes"] == pytest.approx(15.0)    # medyan MFE süresi 10 dk × 1.5
     assert s["loser_mfe_median_pips"] == 5 and s["edge_ratio"] is not None and "<30" in s["sample_note"]
     assert ps.excursion_stats([])["n_closed"] == 0
-
-
-def test_gate_log_summary():
-    rows = [{"decision": "block", "enforced": 0, "symbol": "XAUUSD", "reasons": [{"code": "heat"}, {"code": "cost_r"}], "mult": 1},
-            {"decision": "block", "enforced": 1, "symbol": "XAUUSD", "reasons": [{"code": "heat"}], "mult": 1},
-            {"decision": "allow", "enforced": 0, "symbol": "EURUSD", "reasons": [], "mult": 0.5}]
-    s = summarize_gate_log(rows)
-    assert (s["would_block"], s["blocked_enforced"], s["size_reduced"]) == (2, 1, 1)
-    assert s["by_reason"] == {"heat": 2, "cost_r": 1} and s["by_symbol"] == {"XAUUSD": 2}
 
 
 # ----------------------------------------------------------------------------- tez-geçersizleşme (1.5)
@@ -425,7 +415,7 @@ def test_review_positions_dedups_already_applied_action(monkeypatch):
 
 
 def test_summarize_supervisor_log():
-    from app.routers.portfolio_risk import summarize_supervisor_log
+    from app.routers.positions import summarize_supervisor_log
 
     rows = [
         {"symbol": "XAUUSD", "kind": "llm_proposal", "action": "hold", "mode": "proposal_only"},

@@ -6701,23 +6701,15 @@ async def list_llm_reviews(since_ts: float = 0.0, limit: int = 200, review_id: O
     return await _run_db(op)
 
 
-_RISK_SCHEMA_READY = False
+_POSITION_SCHEMA_READY = False
 
 
-def _ensure_risk_schema(conn) -> None:
+def _ensure_position_schema(conn) -> None:
     """Portföy risk kapısı günlüğü, pozisyon sapma (MAE/MFE) kaydı ve gözetim olayları (idempotent)."""
-    global _RISK_SCHEMA_READY
-    if _RISK_SCHEMA_READY:
+    global _POSITION_SCHEMA_READY
+    if _POSITION_SCHEMA_READY:
         return
     try:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS risk_gate_log (
-                id BIGSERIAL PRIMARY KEY,
-                ts DOUBLE PRECISION NOT NULL,
-                symbol TEXT, direction TEXT, lots DOUBLE PRECISION, mult DOUBLE PRECISION,
-                decision TEXT, mode TEXT, enforced INTEGER DEFAULT 0, reasons TEXT, metrics TEXT
-            )""")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_risk_gate_ts ON risk_gate_log(ts DESC)")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS position_excursions (
                 ticket BIGINT PRIMARY KEY,
@@ -6753,7 +6745,7 @@ def _ensure_risk_schema(conn) -> None:
             )""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_pos_refl_sym_ts ON position_reflections(symbol, created_at DESC)")
         conn.commit()
-        _RISK_SCHEMA_READY = True
+        _POSITION_SCHEMA_READY = True
     except Exception as exc:
         logger.warning("risk şema hazırlama hatası: %s", exc)
 
@@ -6763,20 +6755,6 @@ def _rows(keys, cur):
     for r in cur.fetchall():
         out.append({k: r[k] for k in keys} if hasattr(r, "keys") else dict(zip(keys, r)))
     return out
-
-
-async def log_risk_gate(rec: Dict[str, Any]) -> None:
-    def op(conn):
-        _ensure_risk_schema(conn)
-        conn.execute(
-            "INSERT INTO risk_gate_log (ts, symbol, direction, lots, mult, decision, mode, enforced, reasons, metrics) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (time.time(), rec.get("symbol"), rec.get("direction"), rec.get("lots"), rec.get("mult"), rec.get("decision"),
-             rec.get("mode"), 1 if rec.get("enforced") else 0, json.dumps(rec.get("reasons") or [], ensure_ascii=False),
-             json.dumps(rec.get("metrics") or {}, ensure_ascii=False, default=str)[:4000]))
-        conn.commit()
-
-    await _run_db(op)
 
 
 def _ensure_routine_schema(conn) -> None:
@@ -6839,31 +6817,12 @@ async def last_routine_run_ts(name: str) -> float:
     return await _run_db(op)
 
 
-async def list_risk_gate_log(since_ts: float = 0.0, limit: int = 300) -> List[Dict[str, Any]]:
-    keys = ["id", "ts", "symbol", "direction", "lots", "mult", "decision", "mode", "enforced", "reasons", "metrics"]
-
-    def op(conn):
-        _ensure_risk_schema(conn)
-        cur = conn.execute(f"SELECT {', '.join(keys)} FROM risk_gate_log WHERE ts >= ? ORDER BY ts DESC LIMIT ?",
-                           (since_ts, int(limit)))
-        rows = _rows(keys, cur)
-        for r in rows:
-            for k in ("reasons", "metrics"):
-                try:
-                    r[k] = json.loads(r[k]) if isinstance(r[k], str) else r[k]
-                except Exception:
-                    r[k] = [] if k == "reasons" else {}
-        return rows
-
-    return await _run_db(op)
-
-
 async def upsert_position_excursions(rows: List[Dict[str, Any]], open_tickets: List[int]) -> None:
     """Açık pozisyonların MFE/MAE'sini günceller (en iyi/en kötü korunur); artık açık olmayanları kapalı işaretler."""
     now = time.time()
 
     def op(conn):
-        _ensure_risk_schema(conn)
+        _ensure_position_schema(conn)
         for r in rows:
             conn.execute(
                 """
@@ -6897,7 +6856,7 @@ async def list_position_excursions(since_ts: float = 0.0, limit: int = 2000) -> 
             "mfe_ts", "last_pnl_pips", "last_pnl_usd", "last_seen", "closed_at"]
 
     def op(conn):
-        _ensure_risk_schema(conn)
+        _ensure_position_schema(conn)
         cur = conn.execute(f"SELECT {', '.join(keys)} FROM position_excursions WHERE open_ts >= ? OR closed_at IS NULL "
                            "ORDER BY open_ts DESC LIMIT ?", (since_ts, int(limit)))
         return _rows(keys, cur)
@@ -6907,7 +6866,7 @@ async def list_position_excursions(since_ts: float = 0.0, limit: int = 2000) -> 
 
 async def log_supervisor_event(rec: Dict[str, Any]) -> None:
     def op(conn):
-        _ensure_risk_schema(conn)
+        _ensure_position_schema(conn)
         conn.execute(
             "INSERT INTO position_supervisor_log (ts, ticket, symbol, kind, detail, action, mode) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (time.time(), rec.get("ticket"), rec.get("symbol"), rec.get("kind"), str(rec.get("detail") or "")[:500],
@@ -6921,7 +6880,7 @@ async def list_supervisor_events(since_ts: float = 0.0, limit: int = 300) -> Lis
     keys = ["id", "ts", "ticket", "symbol", "kind", "detail", "action", "mode"]
 
     def op(conn):
-        _ensure_risk_schema(conn)
+        _ensure_position_schema(conn)
         cur = conn.execute(f"SELECT {', '.join(keys)} FROM position_supervisor_log WHERE ts >= ? ORDER BY ts DESC LIMIT ?",
                            (since_ts, int(limit)))
         return _rows(keys, cur)
@@ -6931,7 +6890,7 @@ async def list_supervisor_events(since_ts: float = 0.0, limit: int = 300) -> Lis
 
 async def supervisor_event_exists(ticket: int, kind: str, since_ts: float) -> bool:
     def op(conn):
-        _ensure_risk_schema(conn)
+        _ensure_position_schema(conn)
         row = conn.execute("SELECT COUNT(*) FROM position_supervisor_log WHERE ticket = ? AND kind = ? AND ts >= ?",
                            (int(ticket), kind, since_ts)).fetchone()
         return int(row[0] or 0) > 0
@@ -6944,7 +6903,7 @@ async def upsert_position_reflection(row: Dict[str, Any]) -> None:
     now = float(row.get("created_at") or time.time())
 
     def op(conn):
-        _ensure_risk_schema(conn)
+        _ensure_position_schema(conn)
         conn.execute(
             """
             INSERT INTO position_reflections (
@@ -6999,7 +6958,7 @@ async def list_position_reflections(
     ]
 
     def op(conn):
-        _ensure_risk_schema(conn)
+        _ensure_position_schema(conn)
         q = f"SELECT {', '.join(keys)} FROM position_reflections WHERE created_at >= ?"
         args: List[Any] = [float(since_ts or 0.0)]
         if symbol:

@@ -237,7 +237,6 @@ async def build_dossier(ctx: Dict[str, Any]) -> Dict[str, Any]:
                     break
             features = portfolio_analytics.entry_features(direction, holder["a"], float(cand.get("spread_pips") or 0), float(pip or 0), nm, now)
             try:
-                from app import portfolio_risk
                 vol = await forex_research.run_blocking(forex_research.vol_regime, sym)
                 if vol:
                     features["vol_ratio"], features["vol_pctile"] = vol["ratio"], vol["pctile"]
@@ -251,11 +250,12 @@ async def build_dossier(ctx: Dict[str, Any]) -> Dict[str, Any]:
         perf = None
     try:
         acct = _positions_summary(fx, sym, direction)
-        # Yalnızca para birimi maruziyeti/yığılma bağlamı verilir. Risk bütçesi, ısı ve drawdown kademesi LLM'e VERİLMEZ:
-        # bunlar deterministik risk kapısının işidir; LLM'in "bütçe %0" gerekçesiyle reddetmesi iki katmanı karıştırıyordu.
-        from app import portfolio_risk
-        snap = await portfolio_risk.snapshot(fx._AUTO_SETTINGS)
-        acct = {**(acct or {}), "net_para_birimi_maruziyeti_usd": snap["exposure"]["legs"], "usd_net_maruziyet": snap["exposure"]["usd_net"]}
+        # Net para birimi maruziyeti ba?lam? (rapor/analitik yard?mc?).
+        from app import portfolio_analytics
+        _pos = list(fx._MT5_STATE.get("open_positions") or []) if fx._MT5_STATE.get("connected") else []
+        _prices = {str(k).upper(): float(v) for k, v in (fx._LIVE_PRICES_CACHE or {}).items() if v}
+        _exp = portfolio_analytics.exposure_matrix(_pos, _prices)
+        acct = {**(acct or {}), "net_para_birimi_maruziyeti_usd": _exp["legs"], "usd_net_maruziyet": _exp["usd_net"]}
     except Exception:  # noqa: BLE001
         acct = acct if "acct" in locals() else None
 

@@ -7,7 +7,6 @@ import { showToast } from "../../components/AppToast";
 import { usePolling } from "../../lib/usePolling";
 import { formatUtc3, localDateInput } from "../../lib/format";
 import LlmReviewReport from "./LlmReviewReport";
-import PortfolioRiskReport from "./PortfolioRiskReport";
 import ShadowModesReport from "./ShadowModesReport";
 import RoutinesReport from "./RoutinesReport";
 import PositionSupervisorReport from "./PositionSupervisorReport";
@@ -154,8 +153,8 @@ function exitBadge(t: ClosedTrade): { label: string; cls: string } {
 }
 
 export default function ForexReportsPage() {
-  // Rapor görünümü: işlem raporu, LLM Trader kararları, portföy/risk, gölge modlar, rutinler veya Pozisyon Doktoru.
-  const [view, setView] = useState<"trades" | "llm" | "risk" | "shadow" | "routines" | "supervisor" | "quant">("trades");
+  // Rapor görünümü: işlem raporu, LLM Trader kararları, gölge modlar, rutinler veya Pozisyon Doktoru.
+  const [view, setView] = useState<"trades" | "llm" | "shadow" | "routines" | "supervisor" | "quant">("trades");
   const [trades, setTrades] = useState<ClosedTrade[]>([]);
   const [openPositions, setOpenPositions] = useState<any[]>([]);
   const [kpi, setKpi] = useState<ReportKPI | null>(null);
@@ -431,7 +430,7 @@ export default function ForexReportsPage() {
       </div>
 
       <div role="tablist" aria-label="Rapor türü" className="flex flex-wrap gap-2">
-        {([["trades", "İşlem Raporu"], ["quant", "Quant & Ölçüm"], ["llm", "LLM Kararları"], ["supervisor", "Pozisyon Doktoru"], ["risk", "Portföy & Risk"], ["shadow", "Gölge Modlar"], ["routines", "Rutinler"]] as const).map(([key, label]) => (
+        {([["trades", "İşlem Raporu"], ["quant", "Quant & Ölçüm"], ["llm", "LLM Kararları"], ["supervisor", "Pozisyon Doktoru"], ["shadow", "Gölge Modlar"], ["routines", "Rutinler"]] as const).map(([key, label]) => (
           <button
             key={key}
             type="button"
@@ -447,7 +446,7 @@ export default function ForexReportsPage() {
         ))}
       </div>
 
-      {view === "quant" ? <QuantMetricsReport /> : view === "llm" ? <LlmReviewReport /> : view === "supervisor" ? <PositionSupervisorReport /> : view === "risk" ? <PortfolioRiskReport /> : view === "shadow" ? <ShadowModesReport /> : view === "routines" ? <RoutinesReport /> : (<>
+      {view === "quant" ? <QuantMetricsReport /> : view === "llm" ? <LlmReviewReport /> : view === "supervisor" ? <PositionSupervisorReport /> : view === "shadow" ? <ShadowModesReport /> : view === "routines" ? <RoutinesReport /> : (<>
       {/* KPI PERFORMANS METRİKLERİ KARTLARI */}
       {kpi && (
         <>

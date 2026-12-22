@@ -4,11 +4,11 @@ Kullanıcı: "kaç tane gölge mod varsa raporlar kısmında raporlama sekmesi o
 oluştur". Rapor 5 mekanizmayı tek ekranda toplar; hiçbir satır UYDURULMAZ.
 
 Kilitlenen davranış:
-  1. Beş mekanizma da listelenir (LLM, ML kalibrasyonu, geometri, risk kapısı,
+  1. Beş mekanizma da listelenir (LLM, ML kalibrasyonu, geometri, Forex ML skoru,
      kanıt kapısı) — biri sessizce düşerse test kırılır.
   2. Bir kaynak okunamazsa satır "okunamadı" notuyla YİNE listelenir (rapor boş kalmaz).
   3. `ready` yalnız n >= needed olduğunda true (erken "hazır" deme yok).
-  4. Mod etiketleri gerçeği yansıtır: kanıt kapısı varsayılan `off`, risk kapısı `shadow`.
+  4. Mod etiketleri gerçeği yansıtır: kanıt kapısı varsayılan `shadow`.
   5. Rapor HİÇBİR ayarı değiştirmez (yalnız okuma) — kaynak düzeyinde kanıt.
 """
 import pathlib
@@ -45,7 +45,7 @@ class TestItemSchema(unittest.TestCase):
 
 
 class TestBuild(unittest.TestCase):
-    def test_all_six_mechanisms_tracked(self):
+    def test_all_shadow_mechanisms_tracked(self):
         import asyncio
         rep = asyncio.run(shadow_report.build())
         keys = {i["key"] for i in rep["items"]}
@@ -53,7 +53,7 @@ class TestBuild(unittest.TestCase):
         # GİZLENİR. 2026-11-10: kanıt kapısı varsayılanı `shadow` → artık görünür
         # (hidden_off davranışı `test_off_mode_still_hidden` ile ayrıca kilitli).
         for expected in ("llm_shadow", "ml_calibration", "geometry_shadow",
-                         "forex_ml_shadow", "risk_gate", "abstain_gate"):
+                         "forex_ml_shadow", "abstain_gate"):
             self.assertIn(expected, keys, f"{expected} raporda yok")
         self.assertEqual(rep["count"], len(rep["items"]) + rep["hidden_off"])
 
@@ -78,8 +78,6 @@ class TestBuild(unittest.TestCase):
         by = {i["key"]: i for i in rep["items"]}
         self.assertIn("abstain_gate", by, "varsayılan shadow → raporda görünür")
         self.assertEqual(by["abstain_gate"]["mode"], "shadow")
-        if by["risk_gate"]["mode"] not in ("unknown",):
-            self.assertEqual(by["risk_gate"]["mode"], "shadow")
 
     def test_off_mode_still_hidden(self):
         """KAPALI bir mekanizma hâlâ rapordan gizlenir (sayı `hidden_off`'ta durur)."""
@@ -99,7 +97,6 @@ class TestReadOnly(unittest.TestCase):
         for forbidden in ("_AUTO_SETTINGS.", "_save", "commit(", "requests.post", "method=\"POST\""):
             # `_AUTO_SETTINGS` yalnız OKUNUYOR; atama aranıyor
             if forbidden == "_AUTO_SETTINGS.":
-                self.assertNotIn("_AUTO_SETTINGS.risk_gate_mode =", SRC)
                 self.assertNotIn("_AUTO_SETTINGS.abstain_gate_mode =", SRC)
             else:
                 self.assertNotIn(forbidden, SRC, f"rapor yan etkili olmamalı: {forbidden}")

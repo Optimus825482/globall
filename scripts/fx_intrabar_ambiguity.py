@@ -10,7 +10,7 @@ düşüyorsa hangisinin önce geldiği bar verisinden ÇÖZÜLEMEZ, dolayısıyl
 işlemlerin simülasyondaki PnL'i bir varsayıma bağlıdır. Bu betik o bandı ölçer.
 
 İkinci boşluk: **swap (taşıma) maliyeti hiçbir yerde hesaba girmiyor**
-(`portfolio_risk` `cost_r` = spread + komisyon). Burada GERÇEK swap ölçülür
+(maliyet-R = spread + komisyon). Burada GERÇEK swap ölçülür
 (kapanış deal'inin `swap` alanı), modellenmez.
 
 YÖNTEM (neden güvenilir)

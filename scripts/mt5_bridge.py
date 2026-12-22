@@ -895,7 +895,7 @@ def _swap_catalog(symbols) -> dict:
 
     MT5 `swap_long/short` POINTS modunda **point** cinsindendir; ölçümle doğrulandı:
     **1 pip = 10 point** (3 ve 5 haneli semboller). Diğer modlarda çeviri yapılmaz → None
-    (uydurma değer göndermiyoruz; risk kapısı None'ı "bilinmiyor" sayar).
+    (uydurma değer göndermiyoruz; tüketiciler None'ı "bilinmiyor" sayar).
     """
     out = {}
     for sym in list(symbols or []):

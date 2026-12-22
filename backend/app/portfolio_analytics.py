@@ -12,7 +12,6 @@ import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.portfolio_risk import shrunk_win_rate_lower
 
 MIN_CELL_N = 30
 PRIOR_M = 30.0
@@ -251,3 +250,60 @@ def entry_features(direction: str, analysis: Dict[str, Any], spread_pips: float,
         flags.append("haber_15dk")
     f["hard_flags"] = flags
     return f
+
+def shrunk_win_rate_lower(wins: int, n: int, prior_p: float = 0.5, m: float = 30.0, z: float = 0.84) -> float:
+    """Kazanma oran? i?in b?z?lm?? tahminin alt s?n?r? (~%80 tek y?nl?): (kazan? + m?prior)/(n + m) ? z?SE."""
+    n = max(0, n)
+    p = (wins + m * prior_p) / (n + m)
+    se = (p * (1 - p) / (n + m)) ** 0.5
+    return max(0.0, p - z * se)
+
+
+_EXPOSURE_CONTRACT = {"XAU": 100.0, "XAG": 5000.0, "BTC": 1.0, "ETH": 1.0}
+_FX_CODES = ("EUR", "GBP", "AUD", "NZD", "USD", "CAD", "CHF", "JPY")
+
+
+def legs_of(symbol: str) -> Tuple[str, str]:
+    sym = str(symbol or "").upper()
+    if len(sym) == 6 and sym[:3] in _FX_CODES and sym[3:] in _FX_CODES:
+        return sym[:3], sym[3:]
+    for k in _EXPOSURE_CONTRACT:
+        if sym.startswith(k):
+            return k, "USD"
+    return sym, "USD"
+
+
+def exposure_matrix(positions: List[Dict[str, Any]], prices: Dict[str, float]) -> Dict[str, Any]:
+    """Net para birimi notional maruziyeti (rapor/LLM ba?lam?)."""
+    def contract(sym: str) -> float:
+        for k, v in _EXPOSURE_CONTRACT.items():
+            if sym.startswith(k):
+                return v
+        if sym in ("USTEC", "NAS100", "US30", "US100", "NDX", "DJ30", "WS30"):
+            return 1.0
+        return 100000.0
+    def usd_per_unit(ccy: str):
+        if ccy == "USD":
+            return 1.0
+        if prices.get(ccy + "USD"):
+            return float(prices[ccy + "USD"])
+        if prices.get("USD" + ccy):
+            return 1.0 / float(prices["USD" + ccy])
+        return None
+    legs: Dict[str, float] = {}
+    missing = []
+    for p in positions or []:
+        sym = str(p.get("symbol", "")).upper()
+        sign = 1.0 if str(p.get("direction", "")).upper() == "BUY" else -1.0
+        base, quote = legs_of(sym)
+        unit = usd_per_unit(base)
+        if unit is None:
+            missing.append(sym)
+            continue
+        n = sign * float(p.get("lots", 0) or 0) * contract(sym) * unit
+        legs[base] = legs.get(base, 0.0) + n
+        legs[quote] = legs.get(quote, 0.0) - n
+    gross = sum(abs(v) for v in legs.values())
+    return {"legs": {k: round(v, 2) for k, v in sorted(legs.items(), key=lambda kv: -abs(kv[1]))},
+            "usd_net": round(legs.get("USD", 0.0), 2), "gross": round(gross, 2),
+            "missing_prices": sorted(set(missing))}

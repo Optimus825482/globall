@@ -52,12 +52,12 @@ def test_replay_until_result_and_reopen(state, tmp_path):
     db.close()
 
 
-def test_snapshot_failure_and_kill(state):
-    opening()
+def test_snapshot_failure_holds_commands(state):
+    cmd = opening()
     assert not sync(positions_valid=False)["commands"]
     assert state["open_positions"] == [{"ticket": 1}]
-    fx._AUTO_SETTINGS.risk_kill_switch = True
-    assert not sync()["commands"]
+    # Pozisyon verisi yeniden geçerli olunca tutulan emir iletilir.
+    assert sync()["commands"] == [cmd]
 
 
 def test_emergency(state):
@@ -117,12 +117,12 @@ def test_emergency_latch_survives_restart(state, tmp_path):
 
 
 def test_auxiliary_toggles_reject_write_failure(state, monkeypatch):
-    from app.routers import portfolio_risk
+    from app.routers import positions
     old = fx._AUTO_SETTINGS.model_dump()
     monkeypatch.setattr(fx, "persist_settings", lambda _: False)
     for call in (
         fx.toggle_opportunity_scan(fx.OpportunityScanToggleRequest(enabled=True)),
-        portfolio_risk.positions_supervisor_toggle(portfolio_risk.SupervisorToggleRequest(mode="act")),
+        positions.positions_supervisor_toggle(positions.SupervisorToggleRequest(mode="act")),
     ):
         with pytest.raises(fx.HTTPException) as err:
             asyncio.run(call)

@@ -136,23 +136,6 @@ async def build() -> dict[str, Any]:
                            active=False, measures="Forex ML skor gölgesi",
                            note=f"okunamadı: {type(exc).__name__}"))
 
-    # 4) Portföy risk kapısı — varsayılan `shadow` (yalnız loglar).
-    try:
-        from app import portfolio_risk
-        from app.routers import forex as _fx
-        st = portfolio_risk.settings_cfg(_fx._AUTO_SETTINGS)
-        mode = str(st.get("mode") or "shadow")
-        items.append(_item(
-            "risk_gate", "Portföy risk kapısı", mode=mode, active=(mode != "off"),
-            measures="Korelasyon/yığılma/drawdown gerekçesiyle işlem engellenmeli mi",
-            note=("GÖLGE: engellemez, yalnız 'engellerdi' yazar" if mode == "shadow"
-                  else "ENFORCE: gerçekten engeller/ lotu küçültür" if mode == "enforce"
-                  else "kapalı"),
-            detail="/api/portfolio/gate-log"))
-    except Exception as exc:  # noqa: BLE001
-        items.append(_item("risk_gate", "Portföy risk kapısı", mode="unknown", active=False,
-                           measures="Risk kapısı gölgesi", note=f"okunamadı: {type(exc).__name__}"))
-
     # 5) Kanıt kapısı (P2) — varsayılan `off`.
     try:
         from app.routers import forex as _fx
