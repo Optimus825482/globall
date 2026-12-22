@@ -366,7 +366,7 @@ def parse_verdict(text: str) -> Optional[Dict[str, Any]]:
             "checks": checks_out}
 
 
-PRIMARY_BUDGET_SHARE = 0.5        # yedek model tanımlıysa süre bütçesinin bu payı ana modele verilir
+PRIMARY_BUDGET_SHARE = 0.75       # yedek tanımlıysa ana modele pay (45 sn'de 33.75 sn > ölçülen p90 ~27 sn; 0.5 pay 22.5 sn'de kesip onayları fail-closed'a düşürüyordu)
 FALLBACK_BUDGET_SHARE = 0.6       # yedeğe kalan süre DEĞİL, kendi bağımsız payı verilir (artık süre 10 sn'ye düşüp yedeği boğuyordu)
 MIN_FALLBACK_SEC = 20.0
 

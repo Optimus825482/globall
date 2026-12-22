@@ -375,8 +375,14 @@ class TestRadarSignalGate(unittest.TestCase):
     def _gate(self, sym="EURUSD", hour=12, cand=None, **kw):
         # Saat 12 UTC → majör seans penceresi (7-20) içinde.
         # Nötr DXY: majörde veri yok vetosu bu kapı testlerini kilitlemesin.
-        return forex._evaluate_signal_gate(
-            sym, cand or self._cand(), hour, {"regime": "USD_NEUTRAL"}, **kw)
+        # Kanıt kapsamı ayrı test edilir; bu sınıf piyasa kapılarını izole sınar.
+        old_scope = forex._AUTO_SETTINGS.proof_scope_enabled
+        forex._AUTO_SETTINGS.proof_scope_enabled = False
+        try:
+            return forex._evaluate_signal_gate(
+                sym, cand or self._cand(), hour, {"regime": "USD_NEUTRAL"}, **kw)
+        finally:
+            forex._AUTO_SETTINGS.proof_scope_enabled = old_scope
 
     def test_all_gates_open_is_signal_ready(self):
         res = self._gate()

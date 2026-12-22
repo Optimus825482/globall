@@ -4658,7 +4658,11 @@ _FOREX_VIEWED: Dict[Tuple[str, str], float] = {}
 _FOREX_VIEWED_TTL = 300.0
 # Köprüye tek turda istenebilecek azami (sembol, periyot) çifti. 2026-10-14:
 # 12 → 24 → 28 (DXY + tüm 14 radar sembolü + S3/Squeeze M15 + açık grafik).
-_MT5_WATCH_MAX = 64
+# 2026-12-22: 64 → 96. Sohbet fırsat taraması 6 sembol × 8 zaman dilimi = 48
+# panel çifti ekliyor; 64 tavanında motor çiftleri (DXY, BTCUSD, GBPUSD, US30...)
+# listeden düşüyor, Radar verisi/kararı kör kalıyordu. Yine de motor çiftleri
+# için kapasite ayrılır (aşağıdaki _get_forex_watch), tavan yalnız emniyet üst sınırıdır.
+_MT5_WATCH_MAX = 96
 
 
 def _note_forex_viewed(symbol: str, interval: str) -> None:
@@ -4670,12 +4674,15 @@ def _note_forex_viewed(symbol: str, interval: str) -> None:
 
 
 def _get_forex_watch() -> List[Dict[str, str]]:
-    """Son `_FOREX_VIEWED_TTL` içinde bakılan çiftler (bayat olanlar budanır).
+    """Son `_FOREX_VIEWED_TTL` içinde bakılan çiftler + motorun kalıcı çiftleri.
 
-    Sıra ÖNEMLİ (2026-10-14): panelin ŞU AN baktığı çiftler EN ÖNE konur (kırpma
-    tavana takılırsa motor çiftleri kesilir, panel grafiği ASLA açlığa düşmez).
-    S3/squeeze_kc motor çiftleri ondan sonra KALICI eklenir: bu motorlar broker
-    mumlarıyla sinyal üretir ve panel kapalıyken de çekilmeleri gerekir.
+    Sıra ÖNEMLİ (2026-10-14): panelin ŞU AN baktığı çiftler EN ÖNE konur ki
+    kullanıcı grafiği açtığı anda broker kotasyonuyla canlı aksın. Ancak motor
+    çiftleri (DXY rejimi, Radar/S3/Squeeze/LB/FVG/EAP) panel çiftleriyle
+    tavanın dışına itilemez: onlar için kapasite ayrılır. 2026-12-22'de sohbet
+    fırsat taraması 6 sembol × 8 zaman dilimi = 48 çift ekleyince motor
+    çiftlerinin (DXY, BTCUSD, GBPUSD, US30...) listeden düştüğü ve Radar'ın
+    veri/karar üretemediği canlıda görüldü.
     """
     out: List[Dict[str, str]] = []
     seen: set = set()
@@ -4689,12 +4696,20 @@ def _get_forex_watch() -> List[Dict[str, str]]:
             continue
         viewed.append(((sym, tf), ts))
     viewed.sort(key=lambda kv: -kv[1])
-    for (sym, tf), _ts in viewed:
-        if (sym, tf) not in seen:
-            seen.add((sym, tf))
-            out.append({"symbol": sym, "interval": tf})
-    # 2) Karar fonksiyonlarının 5m mumları. Radar, Donchian, EMA, London ve DXY
-    #    rejim filtresi bu seriyi okur; tik kovasının dolması beklenmez.
+    # 2) Motorun kalıcı/karar çiftleri (öncelik sırası korunur).
+    engine: List[Dict[str, str]] = []
+    engine_seen: set = set()
+
+    def _add_engine(sym: str, tf: str) -> None:
+        s = str(sym or "").strip().upper()
+        key = (s, tf)
+        if not s or key in engine_seen:
+            return
+        engine_seen.add(key)
+        engine.append({"symbol": s, "interval": tf})
+
+    # 2a) Karar fonksiyonlarının 5m mumları. Radar, Donchian, EMA, London ve DXY
+    #     rejim filtresi bu seriyi okur; tik kovasının dolması beklenmez.
     decision_5m = set(RADAR_SCAN_SYMBOLS) | {"DXY"} | set(CANLI_WEEKEND_CRYPTO_SYMBOLS)
     if _AUTO_SETTINGS.lb_enabled:
         decision_5m.update(str(s).upper() for s in (_AUTO_SETTINGS.lb_symbols or []))
@@ -4702,32 +4717,31 @@ def _get_forex_watch() -> List[Dict[str, str]]:
         decision_5m.update(str(s).upper() for s in (_AUTO_SETTINGS.ema_adx_symbols or []))
     decision_5m.update(str(s).upper() for s in (_AUTO_SETTINGS.mode_symbols or []))
     for sym in sorted(s for s in decision_5m if s):
-        key = (sym, "5m")
-        if key not in seen:
-            seen.add(key)
-            out.append({"symbol": sym, "interval": "5m"})
-    # 3) Motorun kalıcı çiftleri (panel kapalıyken de sinyal üretimi için).
+        _add_engine(sym, "5m")
+    # 2b) Motorun diğer kalıcı çiftleri (panel kapalıyken de sinyal üretimi için).
     if _AUTO_SETTINGS.s3_enabled:
         for sym in list(_AUTO_SETTINGS.s3_symbols_5m) + list(_AUTO_SETTINGS.s3_symbols_15m):
-            s = str(sym).upper()
             for tf in ("5m", "15m"):
-                key = (s, tf)
-                if key not in seen:
-                    seen.add(key)
-                    out.append({"symbol": s, "interval": tf})
+                _add_engine(sym, tf)
     if _AUTO_SETTINGS.squeeze_kc_enabled:
         for sym in list(_AUTO_SETTINGS.squeeze_kc_symbols or []):
-            key = (str(sym).upper(), "15m")
-            if key not in seen:
-                seen.add(key)
-                out.append({"symbol": key[0], "interval": key[1]})
+            _add_engine(sym, "15m")
     if _AUTO_SETTINGS.fvg_pullback_enabled:
         for sym in list(_AUTO_SETTINGS.fvg_symbols or []):
-            s = str(sym).upper()
-            key = (s, "5m")
-            if key not in seen:
-                seen.add(key)
-                out.append({"symbol": s, "interval": "5m"})
+            _add_engine(sym, "5m")
+    # Panel çiftleri öne geçer; motor çiftleri için yer ayrılır (tavan dolarsa
+    # önce eski panel çiftleri kırpılır, motor çiftleri asla).
+    viewed_limit = max(0, _MT5_WATCH_MAX - len(engine))
+    for (sym, tf), _ts in viewed[:viewed_limit]:
+        key = (sym, tf)
+        if key not in seen:
+            seen.add(key)
+            out.append({"symbol": sym, "interval": tf})
+    for item in engine:
+        key = (item["symbol"], item["interval"])
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
     return out[:_MT5_WATCH_MAX]
 
 
@@ -5271,6 +5285,16 @@ def _evaluate_signal_gate(
     if direction not in ("BUY", "SELL"):
         reasons.append("direction")
 
+    # Sembol koruması + kanıt kapsamı: motorun 8b1/8b1c kapılarıyla aynı
+    # gerekçe. Burada gösterilmezse Radar "STRONG" der, motor sessizce eler.
+    _blocked_syms = {str(x).strip().upper() for x in (_AUTO_SETTINGS.blocked_symbols or [])}
+    if sym_u in _blocked_syms:
+        reasons.append("blocked_symbol")
+    if _AUTO_SETTINGS.proof_scope_enabled:
+        _scope_syms = {str(x).strip().upper() for x in (_AUTO_SETTINGS.proof_scope_symbols or [])}
+        if _scope_syms and sym_u not in _scope_syms:
+            reasons.append("proof_scope")
+
     veto = None
     if _AUTO_SETTINGS.dxy_filter_enabled:
         veto = dxy_entry_veto(sym, direction, dxy_regime)
@@ -5444,6 +5468,8 @@ _GATE_LABELS: Dict[str, str] = {
     "crypto_quality": "Varlık kalite kalkanı (gövde/aşırı uzama/ADX yetersiz)",
     "weekend_closed": "Hafta sonu tatili: Forex & Emtia piyasası kapalı (7/24 Kripto aktif)",
     "upcoming_news_3star": "Yüksek etkili 3★ veri 30 dk içinde — giriş durduruldu",
+    "blocked_symbol": "Sembol kara listede (blocked_symbols)",
+    "proof_scope": "Kanıt kapsamı dışında (ölçülmüş pozitif kenar yok)",
 }
 # Piyasa kalitesi engelleri. `open_position` BURADA DEĞİL: o piyasanın değil,
 # mevcut durumun sonucu. Ayrım kritik — kullanıcı "sinyal yok"u "piyasa kötü"
@@ -5722,7 +5748,7 @@ async def get_forex_radar(use_cache: bool = True):
         # kullanıcının yapabileceği eylemi ayrı gösterir — panelde rozet bu.
         if gate["signal_ready"]:
             base["tier"] = "STRONG"          # motor şu an işlem açabilir
-        elif gate["gate_passed"]:
+        elif gate["gate_passed"] and set(gate["blocked_by"]) <= {"open_position"}:
             # Piyasa onaylı; engel yalnızca mevcut açık pozisyon.
             base["tier"] = "ACTIVE"
         elif all(r in ("major_session", "major_min_atr") for r in gate["blocked_by"]) and action in ("BUY", "SELL"):
@@ -6173,7 +6199,7 @@ class ForexAutoPaperSettings(BaseModel):
     llm_review_mode: str = Field("veto", pattern="^(veto|advisory)$", description="veto: LLM reddederse işlem açılmaz · advisory: yalnız kayıt/rapor, işlemi engellemez (denemek için)")
     llm_review_fail_open: bool = Field(False, description="LLM yanıt vermez/yavaşsa/bozuksa: False (VARSAYILAN, 2026-11-09) = işlem AÇILMAZ · True = işlem yine açılır (eski davranış). Ölçüm (517 karar): hatalı kararların gölge sonucu -0.17 R, hatasız kararlarınki +0.07 R → hata durumunda işlem açmak kaybettiriyor. Hata oranı %16, medyan gecikme 26 sn.")
     llm_review_min_confidence: int = Field(55, ge=0, le=100, description="Onay için LLM'in minimum güven puanı (altındaki onaylar da engellenir)")
-    llm_review_timeout_sec: float = Field(45.0, ge=3.0, le=90.0, description="LLM incelemesi için en fazla bekleme (sn); düşünen modeller 10-35 sn sürebilir (ölçülen p90 ≈ 27 sn). Yedek model varsa %60'ı ana modele gider. Aşılırsa fail-open/closed kuralı uygulanır")
+    llm_review_timeout_sec: float = Field(45.0, ge=3.0, le=90.0, description="LLM incelemesi için en fazla bekleme (sn); düşünen modeller 10-35 sn sürebilir (ölçülen p90 ≈ 27 sn). Yedek model varsa bütçenin %75'i ana modele gider (45 sn'de 33.75 sn). Aşılırsa fail-open/closed kuralı uygulanır")
     risk_gate_mode: str = Field("enforce", pattern="^(off|shadow|enforce)$", description="Portföy risk kapısı: off · shadow (yalnız günlüğe 'engellerdi' yazar) · enforce (varsayılan: engeller + drawdown çarpanını uygular)")
     risk_kill_switch: bool = Field(False, description="KILL SWITCH: açıkken mod ne olursa olsun yeni giriş (motor ve fırsat taraması) engellenir. Açık pozisyonlara dokunmaz.")
     risk_heat_limit_pct: float = Field(12.0, ge=0.5, le=50.0, description="Toplam açık risk (stop'a kadar) / özsermaye sınırı (%). Araştırma başlangıç değeri 3-6; kaynaksız, önce gölgede kalibre edin.")
@@ -7185,8 +7211,14 @@ def get_symbol_gate_snapshot(
     if action not in ("BUY", "SELL"):
         action = ""
 
-    # --- 0. Kapsam
-    if sym in _AUTO_SETTINGS.allowed_symbols:
+    # --- 0. Kapsam (allowed + kara liste + kanıt kapsamı)
+    _blocked_syms = {str(x).strip().upper() for x in (_AUTO_SETTINGS.blocked_symbols or [])}
+    _scope_syms = {str(x).strip().upper() for x in (_AUTO_SETTINGS.proof_scope_symbols or [])}
+    if sym in _blocked_syms:
+        gates.append(_gate("scope", "block", "Sembol kara listede (blocked_symbols) — işlem açılmaz"))
+    elif _AUTO_SETTINGS.proof_scope_enabled and _scope_syms and sym not in _scope_syms:
+        gates.append(_gate("scope", "block", "Kanıt kapsamı dışında (proof_scope_symbols) — yeni giriş yok"))
+    elif sym in _AUTO_SETTINGS.allowed_symbols:
         gates.append(_gate("scope", "pass", "Sembol kapsam içinde"))
     else:
         gates.append(_gate("scope", "block", "Sembol allowed_symbols DIŞINDA — hiçbir sinyal işleme dönüşmez"))

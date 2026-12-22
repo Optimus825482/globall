@@ -752,6 +752,9 @@ def scan_universe() -> List[str]:
     try:
         from app.routers import forex as _fx
         syms = [str(x).upper() for x in (_fx._AUTO_SETTINGS.allowed_symbols or [])]  # noqa: SLF001
+        blocked = {str(b).strip().upper() for b in (_fx._AUTO_SETTINGS.blocked_symbols or [])}  # noqa: SLF001
+        if blocked:
+            syms = [s for s in syms if s not in blocked]
         if syms:
             return syms
     except Exception:  # noqa: BLE001 — ayar okunamazsa yedeğe düş
