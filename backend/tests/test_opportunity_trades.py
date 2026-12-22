@@ -157,7 +157,6 @@ def _patch_open(monkeypatch, ok=True, reason="x"):
 
     monkeypatch.setattr(fx, "open_scan_position", fake_open)
     monkeypatch.setattr(fx, "get_symbol_trading_specs", lambda sym, **k: {"pip_size": 0.1, "pip_val": 10.0})
-    ot._last_open.clear()
     return calls
 
 
@@ -172,11 +171,7 @@ def test_open_from_scan_opens_qualified_and_reports_skips(monkeypatch):
     assert "Altın BUY: demo hesapta işlem açıldı" in text and "BTCUSD: açılmadı" in text
 
 
-def test_cooldown_prevents_second_open_and_account_refusal_is_reported(monkeypatch):
-    calls = _patch_open(monkeypatch)
-    asyncio.run(ot.open_from_scan({"XAUUSD": analysis()}, {"all": [SCAN]}, None))
-    again = asyncio.run(ot.open_from_scan({"XAUUSD": analysis()}, {"all": [SCAN]}, None))
-    assert len(calls) == 1 and "soğuma" in again["skipped"][0]["reason"]
+def test_account_refusal_is_reported(monkeypatch):
     calls2 = _patch_open(monkeypatch, ok=False, reason="bu sembolde zaten açık pozisyon var")
     res = asyncio.run(ot.open_from_scan({"XAUUSD": analysis()}, {"all": [SCAN]}, None))
     assert calls2 and not res["opened"] and "zaten açık" in res["skipped"][0]["reason"]
@@ -384,7 +379,6 @@ def test_open_requested_blocks_opposite_direction_and_opens_matching(monkeypatch
 
     monkeypatch.setattr(fx, "open_scan_position", fake_open)
     monkeypatch.setattr(fx, "scan_lot_estimate", lambda *a: None)
-    ot._last_open.clear()
     a = analysis(symbol="XAUUSD", score=-2.0, bias="SELL", levels={"resistances": [], "supports": []})
     wrong = asyncio.run(ot.open_requested(a, "BUY", None))
     assert not wrong["opened"] and "ters yönde" in wrong["skipped"][0]["reason"] and not seen
@@ -654,7 +648,7 @@ def test_kalman_and_hmm_hard_veto_without_size_scaling(monkeypatch):
     a = analysis(symbol="XAUUSD", bias="BUY", score=3.5, levels={"resistances": [], "supports": []})
 
     # 1) Kalman 2.2 <= |z| < 2.8 -> lot küçültme YOK, işlem açılır
-    ot._last_open.clear(); calls.clear()
+    calls.clear()
     monkeypatch.setattr(fx, "_RADAR_CACHE", (time.time(), {"candidates": [
         {"symbol": "XAUUSD", "kalman_overextended": True, "kalman_zscore": 2.4}
     ]}))
@@ -662,7 +656,7 @@ def test_kalman_and_hmm_hard_veto_without_size_scaling(monkeypatch):
     assert len(res_k_soft["opened"]) == 1 and len(calls) == 1
 
     # 2) Kalman |z| >= 2.8 -> hard veto
-    ot._last_open.clear(); calls.clear()
+    calls.clear()
     monkeypatch.setattr(fx, "_RADAR_CACHE", (time.time(), {"candidates": [
         {"symbol": "XAUUSD", "kalman_overextended": True, "kalman_zscore": 2.9}
     ]}))
@@ -670,7 +664,7 @@ def test_kalman_and_hmm_hard_veto_without_size_scaling(monkeypatch):
     assert not res_k_veto["opened"] and "Kalman aşırı uzama" in res_k_veto["skipped"][0]["reason"]
 
     # 3) HMM SHOCK_VOLATILITY conf 0.70 -> lot küçültme YOK, işlem açılır
-    ot._last_open.clear(); calls.clear()
+    calls.clear()
     monkeypatch.setattr(fx, "_RADAR_CACHE", (time.time(), {"candidates": [
         {"symbol": "XAUUSD", "hmm_regime": "SHOCK_VOLATILITY", "hmm_confidence": 0.70}
     ]}))
@@ -678,7 +672,7 @@ def test_kalman_and_hmm_hard_veto_without_size_scaling(monkeypatch):
     assert len(res_h_soft["opened"]) == 1 and len(calls) == 1
 
     # 4) HMM SHOCK_VOLATILITY conf >= 0.85 -> hard veto
-    ot._last_open.clear(); calls.clear()
+    calls.clear()
     monkeypatch.setattr(fx, "_RADAR_CACHE", (time.time(), {"candidates": [
         {"symbol": "XAUUSD", "hmm_regime": "SHOCK_VOLATILITY", "hmm_confidence": 0.90}
     ]}))

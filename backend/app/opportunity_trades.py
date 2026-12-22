@@ -9,9 +9,8 @@ Güvenceler
   - Yalnızca DEMO hesap (bkz. `open_scan_position`); motorun açık pozisyon sınırı ve sembol başına tek pozisyon geçerli.
   - Giriş yalnızca MT5 fiyatı varken: Yahoo/MT5 fiyat farkı sahte stop/hedef üretmesin.
   - Kapılar: TradingView yönü + kendi 8 dilimli analizimiz AYNI yönde, zaman dilimi uyumu; haber: açıklanmamış yakın
-    yüksek etkili veri varsa bekler, AÇIKLANMIŞ verinin sonucu teknik yönü destekler (skor eşiği gevşer) ya da çelişir (lot yarıya iner);
-    karşı seviye (direnç/destek) stop mesafesinden uzak değilse ya da çelişen veri varsa LOT küçülür (engellemez;
-    seviye neredeyse üstündeyse yine açılmaz); sembolde soğuma süresi.
+    yüksek etkili veri varsa bekler; açıklanmış veri sonucu yalnız bilgi notu olarak yazılır (lot küçültmez);
+    karşı seviye neredeyse üstündeyse açılmaz (yakınsa not düşülür); seri-SL soğuması ayrıca uygulanır.
 """
 from __future__ import annotations
 
@@ -75,7 +74,6 @@ def universe_now(now_ts: Optional[float] = None) -> List[str]:
 def deep_top_now(now_ts: Optional[float] = None) -> int:
     return WEEKEND_DEEP_TOP if is_weekend(now_ts) else DEEP_ANALYSIS_TOP
 
-SYMBOL_COOLDOWN_SEC = 30 * 60      # aynı sembolde yeni giriş için bekleme (bellek içi)
 CONSEC_LOSS_COOLDOWN_SEC = 120 * 60  # aynı sembolde 2 ardışık SL sonrası 2 saat dinlenme
 SL_ATR_MULT = 1.5                  # stop = 15 dk ATR × 1.5 (scalping nefes payı; yoksa 5m/30m/1h yedeği)
 RR = 2.0                           # hedef = stop × 2.0 (1.5R %65 kısmi TP + %35 runner ile uyumlu)
@@ -93,7 +91,6 @@ NEWS_SUPPORT_SCORE_RELIEF = 0.5    # veri yönü destekliyorsa teknik puan eşi�
 LEVEL_CLEARANCE = 0.8              # karşı seviye en az stop mesafesinin bu katı uzakta olmalı; daha yakınsa LOT küçülür
 LEVEL_HARD_BLOCK = 0.15            # seviye stop mesafesinin %15'inden de yakınsa (neredeyse üstünde) yine de açılmaz
 
-_last_open: Dict[str, float] = {}  # sembol -> son açılış zamanı (süreç ömrü)
 
 
 def news_effect(calendar: Optional[Dict[str, Any]], symbol: str, bias: str) -> Dict[str, Any]:
@@ -293,9 +290,6 @@ async def open_from_scan(analyses: Dict[str, Dict[str, Any]], scan: Dict[str, An
             skipped.append({"symbol": sym, "reason": verdict["reason"]})
             continue
         plan = verdict["plan"]
-        if time.time() - _last_open.get(sym, 0.0) < SYMBOL_COOLDOWN_SEC:
-            skipped.append({"symbol": sym, "reason": "bu sembolde yakın zamanda işlem açıldı (soğuma)"})
-            continue
         await _open_verified(fx, sym, plan, spec, opened, skipped)
     return {"opened": opened, "skipped": skipped}
 
@@ -526,7 +520,6 @@ async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str
     if not res.get("ok"):
         skipped.append({"symbol": sym, "reason": res.get("reason", "emir yazılamadı")})
         return
-    _last_open[sym] = time.time()
     opened.append({"symbol": sym, "direction": plan["direction"], "lots": res["lots"], "risk_usd": res["risk_usd"],
                    "sl_pips": plan["sl_pips"], "tp_pips": plan["tp_pips"], "cmd_id": res["cmd_id"], "note": plan["note"]})
     logger.info("Fırsat işlemi demo hesaba iletildi: %s %s %s lot (%s)", sym, plan["direction"], res["lots"], res["cmd_id"])
