@@ -45,6 +45,14 @@ class TestS3StFlipMinAtr(unittest.TestCase):
         self.assertEqual(s.regime_policy, "symbol_adaptive")
         self.assertEqual(s.s3_btc_budget_pct, 100.0)
 
+    def test_regime_policy_migration_flag_field(self):
+        # 2026-12-23 tek seferlik migrasyon bayrağı: default False ve model_dump'ta
+        # (persisted load / merge yolunda kaybolmasın). Migrasyonun kendisi startup'ta çalışır.
+        s = forex.ForexAutoPaperSettings()
+        self.assertIs(s.regime_policy_migrated_symbol_adaptive, False)
+        merged = forex.merge_settings_payload({})
+        self.assertIn("regime_policy_migrated_symbol_adaptive", merged.model_dump())
+
 
 if __name__ == "__main__":
     unittest.main()

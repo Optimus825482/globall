@@ -6236,6 +6236,10 @@ class ForexAutoPaperSettings(BaseModel):
     supertrend_filter_enabled: bool = Field(True, description="SuperTrend yön teyidi: giriş yalnızca SuperTrend yönüyle aynı tarafta açılır")
     regime_adaptive_enabled: bool = Field(True, description="Piyasa rejimi adaptif yönetimi (2026-12-22): RADAR ve S3 adaylarını kapanmış 5m mumlardan hesaplanan TREND/RANGE/HIGH_VOL rejimine göre süzer. 2026-12-22 kullanıcı talimatıyla DEMO hesapta etkinleştirildi: yalnızca S3 kolları ATR(14)/ATR(100) >= 1.8 olan HIGH_VOL rejiminde kapatılır (s3_highvol). Kanıt: reports/fx_regime/README.md, reports/fx_regime_long/README.md, reports/fx_regime_narrow_s3/README.md. 2026-12-23: demo politikası symbol_adaptive + S3 BTC bütçesi %100 (kullanıcı onayı).")
     regime_policy: str = Field("symbol_adaptive", pattern="^(v1|highvol_only|s3_highvol|directional|directional_range80|symbol_adaptive)$", description="symbol_adaptive S3 ve RADAR için sembole özgü eşikler ve yarım BTC risk bütçesi uygular (S3 BTC bütçesi s3_btc_budget_pct ile ayarlanır). 2026-12-23 kullanıcı onayıyla demo varsayılanı symbol_adaptive (S3+RADAR sembol filtreleri; BTC bütçesi s3_btc_budget_pct). Eski davranış için s3_highvol. directional yalnız EMA yönündeki trend RADAR sinyallerini, directional_range80 ayrıca yatayda skor ≥80 sinyallerini geçirir. İkisi de yüksek oynaklıkta RADAR ve S3 girişlerini durdurur. Diğer politikalar: v1 (RADAR yalnız TREND; S3 TREND+RANGE; HIGH_VOL'da ikisi de kapalı), highvol_only (yalnız HIGH_VOL'da ikisi de kapalı) veya s3_highvol (yalnız S3 kolları HIGH_VOL'da kapalı; RADAR'a dokunmaz). Yalnız regime_adaptive_enabled=True iken etkilidir.")
+    regime_policy_migrated_symbol_adaptive: bool = Field(
+        False,
+        description="İç bayrak: 2026-12-23 onaylı tek seferlik migrasyon (persisted regime_policy='s3_highvol' → 'symbol_adaptive') uygulandı mı? Panel/API ile serbestçe değiştirilebilir.",
+    )
     regime_vol_ratio: float = Field(1.8, ge=1.0, le=5.0, description="HIGH_VOL eşiği: ATR(14)/ATR(100) oranı bu değerin üzerindeyse yüksek oynaklık sayılır. Demo etkin değeri 1.8 (rapor: reports/fx_regime_narrow_s3/README.md); daha geniş filtre 1.5.")
     auto_start_engine: bool = Field(True, description="Demo/paper: uygulama başladığında (deploy/restart sonrası) Otonom Forex Scalper döngüsünü otomatik başlat. 2026-12-22 kullanıcı talebiyle demo hesapta açık; False yapılırsa eski 'restart sonrası manuel toggle' davranışına döner.")
     ev_guard_enabled: bool = Field(True, description="Sembol EV kalkanı: zaman penceresinde sermaye yakan semboller otomatik dinlenmeye alınır")
@@ -6743,6 +6747,30 @@ try:
                     "zaman aşımında işlem açmak kaybettiriyor (hata gölge sonucu -0.17 R vs "
                     "hatasız +0.07 R; hata oranı %16). Önerilen: Ayarlar > LLM Trader > "
                     "fail-closed.")
+            # 2026-12-23 TEK SEFERLİK migrasyon (kullanıcı onayı): önceki onaylı demo
+            # default'u s3_highvol'u taşıyan kalıcı dosyaları symbol_adaptive'e yükselt.
+            # Bayrak yazıldıktan sonra kullanıcı hangi politikayı seçerse o kalır.
+            if (not _AUTO_SETTINGS.regime_policy_migrated_symbol_adaptive
+                    and str(_AUTO_SETTINGS.regime_policy or "") == "s3_highvol"):
+                _AUTO_SETTINGS.regime_policy = "symbol_adaptive"
+                _AUTO_SETTINGS.regime_policy_migrated_symbol_adaptive = True
+                _mig_persist = persist_settings(_AUTO_SETTINGS)
+                if _mig_persist is False:
+                    # Disk yazılamadıysa in-memory etkin ama bayrak kalıcı değil:
+                    # yeniden başlatmada tekrar denenir (idempotent).
+                    logger.warning(
+                        "[FX MIGRASYON] policy symbol_adaptive'a alındı (in-memory); persist başarısız.")
+                elif _mig_persist is None:
+                    # Kalıcılık devre dışı (test/ortam bayrağı): in-memory + log, persist iddiası yok.
+                    logger.warning(
+                        "[FX MIGRASYON] policy symbol_adaptive'a alındı (in-memory); persist devre dışı.")
+                else:
+                    logger.warning(
+                        "[FX MIGRASYON] Kayıtlı regime_policy 's3_highvol' → 'symbol_adaptive' "
+                        "(2026-12-23 kullanıcı onayı, tek seferlik; s3_btc_budget_pct=%s, "
+                        "s3_st_flip_min_atr=%s). Geri alma: panelde policy seçimi.",
+                        _AUTO_SETTINGS.s3_btc_budget_pct, _AUTO_SETTINGS.s3_st_flip_min_atr,
+                    )
             _dropped_phantoms = _enforce_universe_invariant(_AUTO_SETTINGS)
             if _dropped_phantoms:
                 logger.warning(
