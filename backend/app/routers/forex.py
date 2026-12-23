@@ -6141,9 +6141,12 @@ async def calculate_lot_size(req: LotCalculatorRequest):
 #   iyi" görünüp 15 dk bar çekingenliğiyle elenmişti. Bu turda gradyan 0.1'e kadar
 #   monoton ve maxDD bozulmadı → ölçülü değer artık 0.1.
 #   Analiz: docs/FX_2026-10-13_TRAILING_BE_ANALIZ.md (§2026-11-09 ek bölümü)
+#   2026-12-24 KULLANICI ONAYI: 1.0 → 0.1 (2026-11-09 ölçümüyle aynı yön: 0.3→0.1
+#   net $62,020→$101,357, PF 1.93→2.47, maxDD aynı; gradyan 0.1'e monoton.
+#   Analiz: docs/FX_2026-10-13_TRAILING_BE_ANALIZ.md)
 # ls_symbols = XAUUSD + US30 + NAS100: LS kolunun işlem açabildiği evren. NAS100
 #   (= MT5 'USTEC') üç pencerede de pozitif ve XAU/US30 pnl'ini düşürmüyor.
-CANLI_CHANDELIER_ATR_MULT = 1.0
+CANLI_CHANDELIER_ATR_MULT = 0.1
 CANLI_LS_SYMBOLS = ("XAUUSD", "US30", "NAS100")
 # Keltner Squeeze (M15) canlı sembol sabiti — kanıt 5 kanonik sembolde toplandı
 CANLI_SQUEEZE_KC_SYMBOLS = ("XAUUSD", "BTCUSD", "US30", "NAS100", "USDCHF")
