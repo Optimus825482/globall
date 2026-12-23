@@ -608,7 +608,10 @@ async def run_periodic_opportunity_scan(trigger: str = "auto") -> Dict[str, Any]
             from app import forex_news, forex_research
             from app.routers import forex as fx, forex_chat
 
-            syms = forex_research.scan_universe()
+            # FRS kanalı ölçümü negatif (−0.183R); kanal pozitife dönene kadar evren
+            # sabit listede. 2026-12-24 kullanıcı onayı. (US2000/UK100/JP225 vb.
+            # endeks/ekstra semboller FRS taramasına giremez; BTC/XAU/NQ/Dow korunur.)
+            syms = [s for s in forex_research.scan_universe() if s in OPPORTUNITY_UNIVERSE]
             blocked_syms = {
                 str(s).upper() for s in (getattr(fx._AUTO_SETTINGS, "blocked_symbols", None) or [])
             }

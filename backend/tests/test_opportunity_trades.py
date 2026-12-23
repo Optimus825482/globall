@@ -713,3 +713,46 @@ def test_run_periodic_opportunity_scan_filters_blocked_symbols(monkeypatch):
     st = asyncio.run(ot.run_periodic_opportunity_scan(trigger="manual"))
     assert st["status"] == "ok"
     assert scanned_syms == [["XAUUSD"]]
+
+
+def test_run_periodic_opportunity_scan_narrows_universe_to_fixed_list(monkeypatch):
+    """FRS kanalı ölçümü negatif (−0.183R); kanal pozitife dönene kadar evren sabit
+    listede. 2026-12-24 kullanıcı onayı. scan_universe'taki (motor allowed_symbols)
+    endeks/ekstra semboller (US2000/UK100/JP225) FRS taramasına giremez;
+    OPPORTUNITY_UNIVERSE'tekiler (XAUUSD/BTCUSD/US30/USTEC/forex majörleri) kalır."""
+    from app import forex_news, forex_research
+
+    calls = _patch_open(monkeypatch)
+    monkeypatch.setattr(fx, "_LIVE_SPREAD_PIPS", {})
+    monkeypatch.setattr(fx._AUTO_SETTINGS, "dxy_filter_enabled", False, raising=False)
+    monkeypatch.setattr(fx._AUTO_SETTINGS, "correlation_guard", False, raising=False)
+    monkeypatch.setattr(fx._AUTO_SETTINGS, "blocked_symbols", [], raising=False)
+
+    scanned_syms = []
+
+    def fake_scan(syms, n=8):
+        scanned_syms.append(list(syms))
+        return {"scanned": len(syms), "top": [SCAN], "all": [SCAN]}
+
+    monkeypatch.setattr(
+        forex_research, "scan_universe",
+        lambda: ["US2000", "UK100", "JP225", "XAUUSD", "BTCUSD", "US30", "USTEC", "EURUSD"],
+    )
+    monkeypatch.setattr(forex_research, "scan_opportunities", fake_scan)
+    monkeypatch.setattr(forex_research, "mt5_request", lambda sym: None)
+    monkeypatch.setattr(forex_research, "mt5_wait", lambda sym: None)
+    monkeypatch.setattr(forex_research, "analyze_symbol", lambda sym: analysis(symbol=sym))
+
+    async def fake_news(force_refresh=False):
+        return []
+
+    async def fake_z(cal):
+        return None
+
+    monkeypatch.setattr(forex_news, "get_forex_news", fake_news)
+    monkeypatch.setattr(forex_chat, "attach_surprise_z", fake_z)
+
+    st = asyncio.run(ot.run_periodic_opportunity_scan(trigger="manual"))
+    assert st["status"] == "ok"
+    assert scanned_syms == [["XAUUSD", "BTCUSD", "US30", "USTEC", "EURUSD"]]
+    assert not any(s in scanned_syms[0] for s in ("US2000", "UK100", "JP225"))

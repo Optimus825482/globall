@@ -37,7 +37,7 @@ def opening():
         "id": str(uuid4()), "action": "OPEN_ORDER", "origin": "auto",
         "account_login": "7", "expires_at": time.time() + 60, "generation": "current",
         "symbol": "EURUSD", "direction": "BUY", "lots": 0.10,
-        "risk_budget_usd": 12.0, "sl_pips": 1.0,
+        "risk_budget_usd": 12.0, "sl_pips": 4.0,  # spread vetosu min 3x ister (2026-12-24); SL yine min_stop_dist ile 1.0988'e çakılır
     }
 
 
@@ -155,6 +155,69 @@ def test_minimum_lot_above_budget_still_sends_order(bridge, market, opening, set
     assert result["actual_risk_usd"] == pytest.approx(13.0)
     assert result["risk_budget_usd"] == pytest.approx(0.01)
     assert result["status"] == "rejected"      # broker reddi; köprü kapısı değil
+
+
+# ── 2026-12-24 US2000/UK100 olayı savunmaları ────────────────────────────────
+
+def _index_market(bridge, market, monkeypatch, *, bid, ask, volume_min=0.001, volume_step=0.001):
+    """2 basamaklı endeks (US2000 gibi) mock'u: point 0.01, pip_size 1.0."""
+    monkeypatch.setattr(bridge, "get_symbol_trading_specs", lambda *a, **k: {"pip_size": 1.0})
+    market.symbol_info = Mock(return_value=SimpleNamespace(
+        volume_min=volume_min, volume_step=volume_step, volume_max=10.0, filling_mode=2,
+        digits=2, point=0.01, trade_stops_level=0,
+    ))
+    market.symbol_info_tick = Mock(return_value=SimpleNamespace(bid=bid, ask=ask))
+
+
+def test_spread_too_narrow_sl_is_rejected(bridge, market, monkeypatch, opening, settings):
+    """SL, spread'in 3 katından darsa emir GÖNDERİLMEZ (sessiz genişletme yok)."""
+    _index_market(bridge, market, monkeypatch, bid=18000.0, ask=18001.2)   # spread 1.2 puan → min 3.6
+    cmd = {**opening, "id": str(uuid4()), "symbol": "US2000", "sl_pips": 0.5, "tp_pips": 10.0}
+    result = bridge.execute_command(cmd, settings)
+    assert result["success"] is False
+    assert "SL spread'e göre çok dar" in result["error"]
+    assert "min 3x" in result["error"]
+    market.order_send.assert_not_called()
+
+
+def test_spread_adequate_sl_passes_and_keeps_requested_distance(bridge, market, monkeypatch, opening, settings):
+    """spread 1.0 puan → min 3.0; SL 3.3 puan geçer ve istenen mesafeyle gönderilir."""
+    market.order_send.return_value = SimpleNamespace(retcode=10016, comment="broker reject")
+    _index_market(bridge, market, monkeypatch, bid=18000.0, ask=18001.0)
+    cmd = {**opening, "id": str(uuid4()), "symbol": "US2000", "sl_pips": 3.3, "tp_pips": 10.0}
+    result = bridge.execute_command(cmd, settings)
+    market.order_send.assert_called_once()
+    request = market.order_send.call_args.args[0]
+    assert request["sl"] == pytest.approx(17996.70)   # bid - 3.3 puan
+    assert request["tp"] == pytest.approx(18011.00)   # ask + 10.0 puan
+    assert result["status"] == "rejected"             # broker reddi; köprü kapısı değil
+
+
+def test_spread_too_narrow_tp_is_rejected(bridge, market, monkeypatch, opening, settings):
+    _index_market(bridge, market, monkeypatch, bid=18000.0, ask=18001.0)   # spread 1.0 puan → min 3.0
+    cmd = {**opening, "id": str(uuid4()), "symbol": "US2000", "sl_pips": 10.0, "tp_pips": 0.5}
+    result = bridge.execute_command(cmd, settings)
+    assert result["success"] is False
+    assert "TP spread'e göre çok dar" in result["error"]
+    market.order_send.assert_not_called()
+
+
+def test_requested_lot_below_broker_minimum_is_rejected_not_rounded_up(bridge, market, monkeypatch, opening, settings):
+    """US2000 olayı: motor 0.3 lot istedi, köprü 1.0'a yuvarladı → risk 3x aştı. Artık reddedilir."""
+    _index_market(bridge, market, monkeypatch, bid=18000.0, ask=18000.05, volume_min=1.0, volume_step=1.0)
+    low = {**opening, "id": str(uuid4()), "symbol": "US2000", "sl_pips": 24.0, "tp_pips": 45.0, "lots": 0.30}
+    result = bridge.execute_command(low, settings)
+    assert result["success"] is False
+    assert "istenen lot broker minimumunun altında" in result["error"]
+    assert "istenen=0.3" in result["error"] and "min=1.0" in result["error"]
+    market.order_send.assert_not_called()
+
+    ok = {**opening, "id": str(uuid4()), "symbol": "US2000", "sl_pips": 24.0, "tp_pips": 45.0, "lots": 1.00}
+    market.order_send.return_value = SimpleNamespace(retcode=10016, comment="broker reject")
+    result_ok = bridge.execute_command(ok, settings)
+    market.order_send.assert_called_once()
+    assert market.order_send.call_args.args[0]["volume"] == pytest.approx(1.00)
+    assert result_ok["status"] == "rejected"           # broker reddi; köprü kapısı değil
 
 
 def test_opposite_position_prevents_open_without_implicitly_closing(bridge, market, opening, settings):

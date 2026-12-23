@@ -537,6 +537,21 @@ def get_symbol_trading_specs(
         eff_be_pips = max(25.0, round(base_be_floored * mult, 1))
         eff_trail_pips = round(base_trail * mult, 1)
 
+    elif any(k in clean_sym for k in ("JP225", "US2000", "UK100", "HK50", "SWI20", "DE40", "GER40")):
+        # backend forex.py:3339 ile parite; drift kilidi test_bridge_spec_parity.
+        # (2026-12-23 US2000/UK100 olayı: bu dal yokken semboller forex `else`'ine
+        # düşüyordu → pip_size 0.0001/pip_val 10.0, SL broker min stop 0.05 point'a
+        # çakılıyor, TP spread içinde kalıyordu ve 26 işlem 1–8 sn'de kapanıyordu.)
+        pip_size = 1.0           # 1 pip = 1.0 index point
+        mult = 3.0
+        digits = 2
+        pip_val = 1.0            # IC Markets: contract 1.0 → 1 puan = $1
+        base_sl_calc = round(base_sl * mult, 1)
+        eff_sl_pips = max(base_sl_calc, round(atr_pips * 1.5, 1)) if (atr_pips and atr_pips > 0) else base_sl_calc
+        eff_tp_pips = max(round(base_tp * mult, 1), round(eff_sl_pips * 1.83, 1))
+        eff_be_pips = max(25.0, round(eff_sl_pips * 0.75, 1))
+        eff_trail_pips = max(round(base_trail * mult, 1), round(eff_sl_pips * 1.25, 1))
+
     elif len(clean_sym) == 6 and clean_sym[3:6] in ("CAD", "CHF", "GBP", "NZD", "AUD", "EUR"):
         quote = clean_sym[3:6]
         pip_size = 0.0001
@@ -753,15 +768,31 @@ def execute_market_order(cmd: dict, *, settings: dict | None = None) -> dict:
     # MT5 10016 koruması: Stop fiyatı cari fiyata broker stops_level'dan yakın olamaz
     min_stop_dist = max(stops_level * point, point * 5.0)
 
+    # 2026-12-23 US2000/UK100 olayı savunması: SL/TP asla spread içinde kalmasın.
+    # (26 işlem 1–8 sn'de kapandı; spec drift'i yüzünden SL broker min stop'a
+    # çakılıyor, TP tam spread genişliğindeydi.) Motorun istediği SL/TP spread'in
+    # 3 katından dar ise emir GÖNDERİLMEZ — mesafeyi sessizce genişletmek risk
+    # bütçesini gizlice büyütür.
+    spread_points = float(tick.ask) - float(tick.bid)
+    min_sl = 3.0 * spread_points
+    if sl_pips > 0 and sl_pips * pip_size < min_sl:
+        err = f"SL spread'e göre çok dar (sl={sl_pips * pip_size:.1f} puan, spread={spread_points:.1f} puan; min 3x)"
+        print(f"  🛑 [SPREAD VETOSU]: {err}")
+        return {"success": False, "error": err}
+    if tp_pips > 0 and tp_pips * pip_size < min_sl:
+        err = f"TP spread'e göre çok dar (tp={tp_pips * pip_size:.1f} puan, spread={spread_points:.1f} puan; min 3x)"
+        print(f"  🛑 [SPREAD VETOSU]: {err}")
+        return {"success": False, "error": err}
+
     if direction == "BUY":
         order_type = mt5.ORDER_TYPE_BUY
         price = tick.ask
         # BUY işlemi BID fiyatından kapanır; SL Bid altında, TP Ask üzerinde olmalıdır.
-        sl_dist = max(sl_pips * pip_size, min_stop_dist) if sl_pips > 0 else 0.0
+        sl_dist = max(sl_pips * pip_size, min_stop_dist, min_sl) if sl_pips > 0 else 0.0
         sl = round(tick.bid - sl_dist, digits) if sl_pips > 0 else 0.0
         if sl_pips > 0 and sl >= tick.bid - min_stop_dist:
             sl = round(tick.bid - min_stop_dist, digits)
-        tp_dist = max(tp_pips * pip_size, min_stop_dist) if tp_pips > 0 else 0.0
+        tp_dist = max(tp_pips * pip_size, min_stop_dist, min_sl) if tp_pips > 0 else 0.0
         tp = round(price + tp_dist, digits) if tp_pips > 0 else 0.0
         if tp_pips > 0 and tp <= price + min_stop_dist:
             tp = round(price + min_stop_dist, digits)
@@ -769,11 +800,11 @@ def execute_market_order(cmd: dict, *, settings: dict | None = None) -> dict:
         order_type = mt5.ORDER_TYPE_SELL
         price = tick.bid
         # SELL işlemi ASK fiyatından kapanır; SL Ask üzerinde, TP Bid altında olmalıdır.
-        sl_dist = max(sl_pips * pip_size, min_stop_dist) if sl_pips > 0 else 0.0
+        sl_dist = max(sl_pips * pip_size, min_stop_dist, min_sl) if sl_pips > 0 else 0.0
         sl = round(tick.ask + sl_dist, digits) if sl_pips > 0 else 0.0
         if sl_pips > 0 and sl <= tick.ask + min_stop_dist:
             sl = round(tick.ask + min_stop_dist, digits)
-        tp_dist = max(tp_pips * pip_size, min_stop_dist) if tp_pips > 0 else 0.0
+        tp_dist = max(tp_pips * pip_size, min_stop_dist, min_sl) if tp_pips > 0 else 0.0
         tp = round(price - tp_dist, digits) if tp_pips > 0 else 0.0
         if tp_pips > 0 and tp >= price - min_stop_dist:
             tp = round(price - min_stop_dist, digits)
@@ -792,11 +823,15 @@ def execute_market_order(cmd: dict, *, settings: dict | None = None) -> dict:
         return {"success": False, "error": "Geçerli lot ve SL gerekli"}
     if (direction == "BUY" and sl >= price) or (direction == "SELL" and sl <= price):
         return {"success": False, "error": "SL giriş fiyatının yanlış tarafında"}
-    # Broker minimumu HER ZAMAN işlenebilir olmalı: motorun bütçe tahmini
-    # (pip değeri/yuvarlama) broker'ın gerçek sözleşme değerinden küçük
-    # çıkabiliyor ve min lotu reddetmek geçerli emirleri öldürüyordu.
-    # Bütçe aşımı emri ENGELLEMEZ; gerçek risk sonuca yazılır.
-    maximum_lots = max(min_vol, min(raw_lots, lot_ceiling))
+    # Broker volume_min ALTINDAKİ isteği yukarı yuvarlama → reddet (2026-12-24).
+    # US2000 olayı: motor 0.3 lot istedi; köprü 1.0'a yuvarladı, gerçek risk bütçeyi
+    # sessizce ~3x aştı. Bütçe aşımı (broker minimumunda) yine engellenmez, ama lot
+    # minimumun üstüne çekilerek risk büyütülmez.
+    if raw_lots < min_vol:
+        err = f"istenen lot broker minimumunun altında (istenen={raw_lots}, min={min_vol})"
+        print(f"  🛑 {err}")
+        return {"success": False, "error": err}
+    maximum_lots = min(raw_lots, lot_ceiling)
     steps = math.floor((maximum_lots - min_vol) / step_vol + 1e-9)
     lots = round(min_vol + steps * step_vol, 8)
     pnl = mt5.order_calc_profit(order_type, symbol, lots, price, sl)
