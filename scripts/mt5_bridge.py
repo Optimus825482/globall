@@ -10,10 +10,12 @@ from __future__ import annotations
 import argparse
 import calendar
 import datetime
+import hashlib
 import math
 import json
 import os
 from pathlib import Path
+from typing import Optional, Set
 import sqlite3
 import sys
 import time
@@ -590,6 +592,26 @@ def get_symbol_trading_specs(
     }
 
 
+def pyramid_entry_gate(total_dir_profit: float, sl_protected_all: bool) -> "tuple[bool, str]":
+    """P0 piramitleme kapısı (2026-12-24 Görev 3: eşik `<= 0` — saf, test edilebilir).
+
+    `app.routers.forex.pyramid_entry_gate` ile birebir aynı kural:
+      * toplam pnl <= 0 → RET (`pyramid_nonpositive_total`): eski `any()` kontrolü
+        tek risksiz pozisyonla zarara ekleme deliği açıyordu; Görev 3 ile başabaş
+        (0) toplam da ekleme için yeterli sayılmaz (istisna YOK, katı `> 0` şartı),
+      * toplam pnl > 0 VE tüm katmanlar risksiz (SL girişte) → İZİN (istisna),
+      * aksi halde +$2.00 kâr eşiği aranır.
+    """
+    if total_dir_profit <= 0.0:
+        return False, (f"pyramid_nonpositive_total: aynı yönde açık pozisyonların toplam pnl'i "
+                       f"sıfır veya negatif (${total_dir_profit:+.2f}); SL-korunma istisnası uygulanmaz")
+    if sl_protected_all:
+        return True, ""
+    if total_dir_profit < 2.0:
+        return False, f"mevcut pozisyon henüz yeterli kârda değil (${total_dir_profit:+.2f} < +$2.00)"
+    return True, ""
+
+
 def _trade_result(res, requested_volume: float) -> dict:
     if res is None:
         return {"success": False, "status": "unknown", "error": str(mt5.last_error())}
@@ -743,13 +765,25 @@ def execute_market_order(cmd: dict, *, settings: dict | None = None) -> dict:
 
     if same_dir_positions:
         total_dir_profit = sum(getattr(pos, "profit", 0.0) for pos in same_dir_positions)
-        sl_protected = any(
-            (direction == "BUY" and float(getattr(pos, "sl", 0.0) or 0.0) > float(getattr(pos, "price_open", 0.0) or 0.0) > 0)
-            or (direction == "SELL" and 0 < float(getattr(pos, "sl", 0.0) or 0.0) < float(getattr(pos, "price_open", 0.0) or 0.0))
-            for pos in same_dir_positions
-        )
-        if not sl_protected and total_dir_profit < 2.0:
-            err = f"{symbol} {direction} yönünde açık {same_dir_count} pozisyon henüz yeterli kârda/risksiz değil (${total_dir_profit:+.2f} < +$2.00). Zarara ekleme engellendi!"
+        # P0 (2026-12-24) piramitleme deliği düzeltmesi + Görev 3 (`<= 0`): SL-korunmuş
+        # istisnası artık yalnız TOPLAM pnl > 0 VE TÜM katmanlar risksizken geçerli;
+        # toplam pnl <= 0 iken istisna YOK (eski `any()` tek risksiz pozisyonla, diğeri
+        # zarardayken, zarara ekleme izni veriyordu). Motor tarafındaki
+        # `app.routers.forex.pyramid_entry_gate` ile birebir aynı kural.
+        def _sl_at_entry(pos) -> bool:
+            sl_v = float(getattr(pos, "sl", 0.0) or 0.0)
+            en = float(getattr(pos, "price_open", 0.0) or 0.0)
+            return (direction == "BUY" and sl_v > en > 0) or (direction == "SELL" and 0 < sl_v < en)
+        sl_protected_all = all(_sl_at_entry(pos) for pos in same_dir_positions)
+        gate_ok, gate_err = pyramid_entry_gate(total_dir_profit, sl_protected_all)
+        if not gate_ok:
+            if gate_err.startswith("pyramid_nonpositive_total"):
+                err = (f"pyramid_nonpositive_total: {symbol} {direction} yönünde açık {same_dir_count} "
+                       f"pozisyonun toplam pnl'i sıfır veya negatif (${total_dir_profit:+.2f}) — "
+                       "SL-korunma istisnası uygulanmaz. Zarara/başabaşa ekleme engellendi!")
+            else:
+                err = (f"{symbol} {direction} yönünde açık {same_dir_count} pozisyon henüz yeterli "
+                       f"kârda/risksiz değil (${total_dir_profit:+.2f} < +$2.00). Zarara ekleme engellendi!")
             print(f"  🛑 [PİRAMİTLEME ENGELİ]: {err}")
             return {"success": False, "error": err}
 
@@ -897,11 +931,15 @@ def execute_market_order(cmd: dict, *, settings: dict | None = None) -> dict:
     if not protected:
         result.update(status="unknown", success=False, error="Gerçekleşen işlemin broker SL'si doğrulanamadı")
     if protected:
+        _acct_h, _leg_h, _msk_h, _srv_h = _ensure_active_account_context()
         # Kısmi Kâr Al hedefini açılan pozisyona bağla (server: partial_pips)
         partial_pips = float(cmd.get("partial_pips", 0.0) or 0.0)
         if partial_pips > 0 and bool(CURRENT_SETTINGS.get("partial_tp_enabled", True)):
             if position.ticket not in PARTIAL_TP_MAP:
-                PARTIAL_TP_MAP[position.ticket] = {"target_pips": partial_pips, "done": False}
+                ptp_obj = {"target_pips": partial_pips, "done": False}
+                PARTIAL_TP_MAP[position.ticket] = ptp_obj
+                if _acct_h:
+                    PARTIAL_TP_MAP.bind_owner(position.ticket, _acct_h)
                 print(f"  💰 [KISMİ TP PLANI]: Bilet #{position.ticket} ilk kâr hedefi +{partial_pips:.1f}p")
         # Pozisyon bazlı BE/Trail çıkış planı (server: be_pips/trail_pips/be_lock_ratio — ATR'li).
         # Yoksa dynamic exits mevcut ATR'siz spec fallback'ine düşer (eski davranış korunur).
@@ -927,6 +965,9 @@ def execute_market_order(cmd: dict, *, settings: dict | None = None) -> dict:
                     "hmm_regime": str(cmd.get("hmm_regime") or "UNKNOWN"),
                 }
                 print(f"  🎯 [ÇIKIŞ PLANI]: Bilet #{position.ticket} BE {cmd_be:.1f}p / Trail {cmd_trail:.1f}p (motor cmd)")
+                # t20 P1 Görev 3: çıkış planı diske yazılır → köprü restart'ında
+                # açılmış pozisyon spec fallback'ine düşmez (BE/trail korunur).
+                save_exit_profiles()
     return result
 
 
@@ -1174,20 +1215,446 @@ def execute_close_all(cmd: dict) -> dict:
             "remaining_positions": remaining_by_ticket, "outcomes": outcomes}
 
 
-POSITION_PROTECTION_MAP: Dict[int, str] = {}  # ticket -> "BREAKEVEN" | "TRAILING"
-PARTIAL_TP_MAP: Dict[int, Dict[str, Any]] = {}  # ticket -> {"target_pips": float, "done": bool}
+class _AccountScopedTicketDict(dict):
+    """Her bilet kaydını yazıldığı anda aktif hesap+sunucu kimliğine bağlayan dict.
+
+    Yerinde güncellenen dict/list değerleri (`POSITION_EXITS[t]["be_pips"] = ...`
+    veya `POSITION_VELOCITY_HISTORY[t].append(...)`) ilk yazıldığı hesabın sahipliğini
+    korur; `pop`/`__delitem__`/`clear`/`popitem` çağrıları sahiplik kaydını da siler.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__()
+        self._owners: Dict[Any, str] = {}
+        if args or kwargs:
+            self.update(*args, **kwargs)
+
+    @staticmethod
+    def _resolve_current_owner() -> str:
+        try:
+            acc = mt5.account_info() if mt5 is not None else None
+        except Exception:  # noqa: BLE001
+            acc = None
+        if acc is not None and isinstance(getattr(acc, "login", None), bool):
+            return ""
+        cur_hash, _leg, _msk, _srv = _exit_account_hashes()
+        return cur_hash or ""
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        cur_owner = self._resolve_current_owner()
+        if not cur_owner and key in self and self._owners.get(key, ""):
+            # Kimlik belirsizken (bağlantı kesintisi vb.) doğrulanmış bir hesaba ait
+            # mevcut kaydın sahipliğini veya değerini bozma.
+            return
+        self._owners[key] = cur_owner
+        super().__setitem__(key, value)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    def update(self, other: Any = (), /, **kwargs: Any) -> None:
+        if hasattr(other, "keys"):
+            for k in other.keys():
+                self[k] = other[k]
+        else:
+            for k, v in other:
+                self[k] = v
+        for k, v in kwargs.items():
+            self[k] = v
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(key)
+        self._owners.pop(key, None)
+
+    def pop(self, key: Any, *args: Any) -> Any:
+        self._owners.pop(key, None)
+        return super().pop(key, *args)
+
+    def popitem(self) -> Tuple[Any, Any]:
+        k, v = super().popitem()
+        self._owners.pop(k, None)
+        return k, v
+
+    def clear(self) -> None:
+        super().clear()
+        self._owners.clear()
+
+    def owner_of(self, key: Any) -> str:
+        return self._owners.get(key, "")
+
+    def bind_owner(self, key: Any, owner_hash: str) -> None:
+        if key in self:
+            self._owners[key] = owner_hash
+
+    def reassign_owner(self, old_hash: str, new_hash: str) -> None:
+        for k, owner in list(self._owners.items()):
+            if owner == old_hash:
+                self._owners[k] = new_hash
+
+    def purge_not_owned_by(self, cur_hash: str) -> None:
+        for k in list(self.keys()):
+            if self._owners.get(k, "") != cur_hash:
+                self.pop(k, None)
+
+
+POSITION_PROTECTION_MAP: _AccountScopedTicketDict = _AccountScopedTicketDict()  # ticket -> "BREAKEVEN" | "TRAILING"
+PARTIAL_TP_MAP: _AccountScopedTicketDict = _AccountScopedTicketDict()  # ticket -> {"target_pips": float, "done": bool}
 # ticket -> pozisyon bazlı çıkış parametreleri (server cmd'den; ATR'li motor değerleri).
 # Köprü artık BE/Trail'i kendi ATR'siz spec'inden DEĞİL, işlemi açan motorun değerlerinden yönetir —
 # spec çift kopyası (backend köprü ayrışması) kaynaklı erken-kar kesme/trailing sıkı-kilit düzeltmesi.
-POSITION_EXITS: Dict[int, Dict[str, Any]] = {}
+POSITION_EXITS: _AccountScopedTicketDict = _AccountScopedTicketDict()
 # ticket -> açılıştan bu yana görülen en yüksek lehte kâr (pips). Chandelier trailing'in
 # tepe-çapalı (peak-anchored) tabanı budur: replay kanıtı MFE - mult*ATR'nin tek iyileştiren
 # kaldıraç olduğunu, sabit-pip mesafesinin (12/20/30/40p) düz kaldığını gösterdi (2026-10-13).
-POSITION_MFE_PIPS: Dict[int, float] = {}
+POSITION_MFE_PIPS: _AccountScopedTicketDict = _AccountScopedTicketDict()
 # ticket -> giriş ATR'si (pips). İlk görüldüğünde BİR KEZ hesaplanır ve dondurulur; böylece
 # chandelier mesafesi pozisyon yaşamı boyunca sabit kalır (yeniden hesaplama sürüklenmesi olmaz).
-POSITION_ENTRY_ATR_PIPS: Dict[int, float] = {}
-POSITION_VELOCITY_HISTORY: Dict[int, list] = {}
+POSITION_ENTRY_ATR_PIPS: _AccountScopedTicketDict = _AccountScopedTicketDict()
+POSITION_VELOCITY_HISTORY: _AccountScopedTicketDict = _AccountScopedTicketDict()
+_PENDING_EXIT_PROFILES_RESTORE: bool = False
+_ACTIVE_ACCOUNT_HASH: str = ""
+_ACTIVE_ACCOUNT_LEGACY_HASH: str = ""
+_ACTIVE_ACCOUNT_SERVER_BOUND: bool = False
+_TICKET_STATE_MAPS = (
+    POSITION_PROTECTION_MAP,
+    PARTIAL_TP_MAP,
+    POSITION_EXITS,
+    POSITION_MFE_PIPS,
+    POSITION_ENTRY_ATR_PIPS,
+    POSITION_VELOCITY_HISTORY,
+)
+
+# ── t20 P1 Görev 3: pozisyon bazlı çıkış planı KALICILIĞI ────────────────────────────
+# POSITION_EXITS bellek-içi olduğu için köprü restart'ında be_pips/trail_pips
+# (ve entry_atr_pips/be_lock_ratio) KAYBOLUYORDU: açılmış pozisyon spec fallback'ine
+# düşüyor (erken BE kâr kesme / sıkı trailing riski), backend'e de be/trail=0.0
+# yankılanıyordu. Düzeltme: her yazımda ticket→profil tablosu atomik JSON dosyasına
+# yazılır; köprü başlangıcında CANLI pozisyon ticket'larına uyan kayıtlar
+# POSITION_EXITS'e geri yüklenir. Dosya yolu: `MT5_EXIT_PROFILES_PATH` env → repo
+# `outputs/exit_profiles.json` → %LOCALAPPDATA%\Globall\exit_profiles.json.
+# Hata toleranslı: kalıcılık hatası ASLA işlem döngüsünü kesmez.
+
+def exit_profiles_path() -> Path:
+    """Çıkış planı kalıcılık dosyası yolu (env → repo outputs → LOCALAPPDATA)."""
+    env_p = str(os.environ.get("MT5_EXIT_PROFILES_PATH") or "").strip()
+    if env_p:
+        return Path(env_p)
+    try:
+        out_dir = Path(__file__).resolve().parent.parent / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return out_dir / "exit_profiles.json"
+    except OSError:
+        pass
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Globall" / "exit_profiles.json"
+
+
+def _exit_account_hashes(
+    account_login: Optional[Any] = None,
+    account_server: Optional[Any] = None,
+) -> Tuple[str, str, str, bool]:
+    """Hesap kimliği (login + broker server) için SHA-256 özetleri ve maskeli gösterim döner.
+
+    Dönen: `(primary_hash, legacy_login_hash, masked, has_server)`.
+    `login` eksik, boş veya `'0'` ise `('', '', '', False)` döner.
+    """
+    raw_login = ""
+    raw_server = ""
+    acc = None
+    try:
+        acc = mt5.account_info() if mt5 is not None else None
+    except Exception:  # noqa: BLE001
+        acc = None
+
+    if account_login is not None:
+        cand = str(account_login).strip()
+        if cand and cand != "0":
+            raw_login = cand
+    elif acc is not None:
+        cand = str(getattr(acc, "login", "") or "").strip()
+        if cand and cand != "0":
+            raw_login = cand
+
+    if not raw_login:
+        return "", "", "", False
+
+    if account_server is not None:
+        raw_server = str(account_server).strip()
+    elif acc is not None:
+        acc_login = str(getattr(acc, "login", "") or "").strip()
+        if account_login is None or acc_login == raw_login:
+            raw_server = str(getattr(acc, "server", "") or "").strip()
+
+    legacy_hash = hashlib.sha256(raw_login.encode("utf-8")).hexdigest()[:16]
+    has_server = bool(raw_server)
+    if has_server:
+        primary_hash = hashlib.sha256(f"{raw_login}@{raw_server}".encode("utf-8")).hexdigest()[:16]
+    else:
+        primary_hash = legacy_hash
+    tail = raw_login[-4:] if len(raw_login) >= 4 else raw_login
+    return primary_hash, legacy_hash, f"#…{tail}", has_server
+
+
+def _exit_account_identity(
+    account_login: Optional[Any] = None,
+    account_server: Optional[Any] = None,
+) -> Tuple[str, str]:
+    """Hesap kimliğini SHA-256 özeti ve maskeli gösterim olarak döner."""
+    primary_hash, _legacy_hash, masked, _has_server = _exit_account_hashes(
+        account_login, account_server
+    )
+    return primary_hash, masked
+
+
+def _drop_ticket_from_all_maps(ticket: int) -> None:
+    """Bir bileti bellek-içi tüm pozisyon durum haritalarından temizler."""
+    for state_map in _TICKET_STATE_MAPS:
+        state_map.pop(ticket, None)
+
+
+def _ensure_active_account_context(
+    account_login: Optional[Any] = None,
+    account_server: Optional[Any] = None,
+    *,
+    mark_pending_on_switch: bool = True,
+) -> Tuple[str, str, str, bool]:
+    """Aktif hesap/sunucu kimliğini izler; hesap değişiminde `cur_hash` ile
+    yazılmamış tüm bilet kayıtlarını bellek-içi haritalardan temizler.
+
+    Kimlik belirsizse (`''`) belleğe ve aktif sahipliğe dokunmaz.
+    """
+    global _ACTIVE_ACCOUNT_HASH, _ACTIVE_ACCOUNT_LEGACY_HASH, _ACTIVE_ACCOUNT_SERVER_BOUND
+    global _PENDING_EXIT_PROFILES_RESTORE
+
+    cur_hash, cur_legacy_hash, cur_masked, has_server = _exit_account_hashes(
+        account_login, account_server
+    )
+    if not cur_hash:
+        return "", "", "", False
+
+    if not _ACTIVE_ACCOUNT_HASH:
+        _ACTIVE_ACCOUNT_HASH = cur_hash
+        _ACTIVE_ACCOUNT_LEGACY_HASH = cur_legacy_hash
+        _ACTIVE_ACCOUNT_SERVER_BOUND = has_server
+        for state_map in _TICKET_STATE_MAPS:
+            state_map.purge_not_owned_by(cur_hash)
+    elif _ACTIVE_ACCOUNT_HASH != cur_hash:
+        if (
+            not _ACTIVE_ACCOUNT_SERVER_BOUND
+            and has_server
+            and _ACTIVE_ACCOUNT_HASH == cur_legacy_hash
+        ):
+            # Aynı hesabın broker server bilgisi sonradan geldi → sahipliği yükselt
+            for state_map in _TICKET_STATE_MAPS:
+                state_map.reassign_owner(_ACTIVE_ACCOUNT_HASH, cur_hash)
+            _ACTIVE_ACCOUNT_HASH = cur_hash
+            _ACTIVE_ACCOUNT_LEGACY_HASH = cur_legacy_hash
+            _ACTIVE_ACCOUNT_SERVER_BOUND = True
+        else:
+            # Hesap veya broker sunucusu değişti → cur_hash'e ait olmayan tüm kayıtları temizle.
+            # Kimlik belirsizken (owner == "") yazılmış kayıtlar yeni hesaba DEVREDİLMEZ.
+            for state_map in _TICKET_STATE_MAPS:
+                state_map.purge_not_owned_by(cur_hash)
+            _ACTIVE_ACCOUNT_HASH = cur_hash
+            _ACTIVE_ACCOUNT_LEGACY_HASH = cur_legacy_hash
+            _ACTIVE_ACCOUNT_SERVER_BOUND = has_server
+            if mark_pending_on_switch:
+                _PENDING_EXIT_PROFILES_RESTORE = True
+
+    return cur_hash, cur_legacy_hash, cur_masked, has_server
+
+
+def save_exit_profiles(
+    account_login: Optional[Any] = None,
+    account_server: Optional[Any] = None,
+) -> bool:
+    """POSITION_EXITS'i atomik JSON olarak yazar (hata toleranslı; True=başarı).
+
+    Hesap kimliği bilinmiyorsa mevcut dosyayı korumak için yazma yapmaz (False döner).
+    """
+    try:
+        if account_login is not None:
+            pre_hash = _exit_account_hashes(account_login, account_server)[0]
+            if pre_hash:
+                POSITION_EXITS.reassign_owner("", pre_hash)
+                try:
+                    _acc_now = mt5.account_info() if mt5 is not None else None
+                except Exception:  # noqa: BLE001
+                    _acc_now = None
+                if _acc_now is not None and not isinstance(getattr(_acc_now, "login", None), (int, str)):
+                    _mock_hash = _exit_account_hashes()[0]
+                    if _mock_hash and _mock_hash != pre_hash:
+                        POSITION_EXITS.reassign_owner(_mock_hash, pre_hash)
+        acct_hash, _legacy_hash, acct_masked, has_server = _ensure_active_account_context(
+            account_login, account_server, mark_pending_on_switch=True
+        )
+        if not acct_hash:
+            return False
+        # Boş tablo da yazılır (son kaydın silinişi diskteki stale'i temizler);
+        # save yalnız değişimde çağrılır (insert/pop) → döngü maliyeti yok.
+        p = exit_profiles_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        accounts_map: Dict[str, Any] = {}
+        if p.exists():
+            try:
+                with open(p, "r", encoding="utf-8") as ef:
+                    existing = json.load(ef)
+                if isinstance(existing, dict):
+                    raw_accts = existing.get("accounts")
+                    if isinstance(raw_accts, dict):
+                        accounts_map = {
+                            str(k): dict(v)
+                            for k, v in raw_accts.items()
+                            if isinstance(v, dict)
+                        }
+                    prev_hash = str(existing.get("account_hash") or "").strip()
+                    prev_exits = existing.get("exits")
+                    if (
+                        prev_hash
+                        and prev_hash != acct_hash
+                        and prev_hash not in accounts_map
+                        and isinstance(prev_exits, dict)
+                    ):
+                        accounts_map[prev_hash] = {
+                            "account_masked": str(existing.get("account_masked") or ""),
+                            "account_server_bound": bool(existing.get("account_server_bound", False)),
+                            "saved_ts": existing.get("saved_ts", 0),
+                            "exits": dict(prev_exits),
+                        }
+            except Exception:  # noqa: BLE001
+                accounts_map = {}
+
+        now_ts = time.time()
+        cur_exits = {
+            str(int(t)): dict(prof)
+            for t, prof in POSITION_EXITS.items()
+            if POSITION_EXITS.owner_of(t) == acct_hash
+        }
+        accounts_map[acct_hash] = {
+            "account_masked": acct_masked,
+            "account_server_bound": has_server,
+            "saved_ts": now_ts,
+            "exits": cur_exits,
+        }
+        data = {
+            "version": 1,
+            "saved_ts": now_ts,
+            "account_hash": acct_hash,
+            "account_masked": acct_masked,
+            "account_server_bound": has_server,
+            "exits": cur_exits,
+            "accounts": accounts_map,
+        }
+        tmp = p.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+        return True
+    except Exception as exc:  # noqa: BLE001 — kalıcılık hatası ticareti kesmez
+        print(f"  ⚠️ [ÇIKIŞ PLANI KAYIT]: {exc}")
+        return False
+
+
+def load_exit_profiles(
+    live_tickets: Optional[Set[int]] = None,
+    account_login: Optional[Any] = None,
+    account_server: Optional[Any] = None,
+) -> int:
+    """Kayıtlı çıkış planlarını POSITION_EXITS'e geri yükler (t20 P1 Görev 3).
+
+    `live_tickets` verilirse yalnız o ticket'lar yüklenir (stale/ticket-reuse
+    temizliği — kapalı pozisyonun planı canlıya taşınmaz). `live_tickets is None`
+    ise veya aktif hesap kimliği (`account_login` / `mt5.account_info()`) eksik/
+    bilinmiyorsa yüklemeyi erteler (`_PENDING_EXIT_PROFILES_RESTORE=True`),
+    dosyayı ve mevcut bellek-içi profilleri koruyarak 0 döner.
+    Dönen: yüklenen kayıt sayısı; herhangi bir hatada 0 (fail-open).
+    """
+    global _PENDING_EXIT_PROFILES_RESTORE
+    try:
+        if live_tickets is None:
+            _PENDING_EXIT_PROFILES_RESTORE = True
+            return 0
+        cur_hash, cur_legacy_hash, cur_masked, has_server = _ensure_active_account_context(
+            account_login, account_server, mark_pending_on_switch=False
+        )
+        if not cur_hash:
+            _PENDING_EXIT_PROFILES_RESTORE = True
+            return 0
+        p = exit_profiles_path()
+        if not p.exists():
+            _PENDING_EXIT_PROFILES_RESTORE = False
+            return 0
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            _PENDING_EXIT_PROFILES_RESTORE = False
+            return 0
+
+        exits: Optional[Dict[str, Any]] = None
+        accounts_map = data.get("accounts")
+        if isinstance(accounts_map, dict):
+            acct_entry = accounts_map.get(cur_hash)
+            if isinstance(acct_entry, dict) and isinstance(acct_entry.get("exits"), dict):
+                exits = acct_entry.get("exits")
+            elif cur_legacy_hash and cur_legacy_hash != cur_hash:
+                leg_entry = accounts_map.get(cur_legacy_hash)
+                if (
+                    isinstance(leg_entry, dict)
+                    and not bool(leg_entry.get("account_server_bound", False))
+                    and isinstance(leg_entry.get("exits"), dict)
+                ):
+                    exits = leg_entry.get("exits")
+
+        if exits is None:
+            file_hash = str(data.get("account_hash") or "").strip()
+            file_masked = str(data.get("account_masked") or "yok")
+            if not file_hash:
+                # Eski/eksik account_hash içermeyen format: yanlış hesaba uygulanmaz, dosya korunur.
+                _PENDING_EXIT_PROFILES_RESTORE = False
+                return 0
+            file_server_bound = bool(data.get("account_server_bound", False))
+            if file_server_bound:
+                if not has_server or file_hash != cur_hash:
+                    print(
+                        f"  ⚠️ [ÇIKIŞ PLANI]: hesap/sunucu değişti (dosya={file_masked}, aktif={cur_masked}) — eski profiller atlandı"
+                    )
+                    _PENDING_EXIT_PROFILES_RESTORE = False
+                    return 0
+            elif file_hash not in (cur_hash, cur_legacy_hash):
+                print(
+                    f"  ⚠️ [ÇIKIŞ PLANI]: hesap değişti (dosya={file_masked}, aktif={cur_masked}) — eski profiller atlandı"
+                )
+                _PENDING_EXIT_PROFILES_RESTORE = False
+                return 0
+            raw_exits = data.get("exits")
+            exits = raw_exits if isinstance(raw_exits, dict) else None
+
+        if not isinstance(exits, dict):
+            _PENDING_EXIT_PROFILES_RESTORE = False
+            return 0
+        loaded = 0
+        for k, prof in exits.items():
+            try:
+                ticket = int(k)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(prof, dict):
+                continue
+            if ticket not in live_tickets:
+                continue
+            if ticket not in POSITION_EXITS:
+                prof_copy = dict(prof)
+                POSITION_EXITS[ticket] = prof_copy
+                POSITION_EXITS.bind_owner(ticket, cur_hash)
+                loaded += 1
+        _PENDING_EXIT_PROFILES_RESTORE = False
+        return loaded
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ⚠️ [ÇIKIŞ PLANI YÜKLEME]: {exc}")
+        return 0
+
+
 CURRENT_SETTINGS: Dict[str, Any] = {
     "breakeven_pips": 14.0,
     "trailing_stop_pips": 20.0,
@@ -1230,11 +1697,16 @@ def _compute_atr_pips(sym: str, pip_size: float) -> float:
 
 def check_and_apply_dynamic_exits(be_pips: float, trail_pips: float):
     """Her açık MT5 pozisyonu için Breakeven ve Trailing Stop seviyelerini yerel olarak denetler ve uygular."""
+    acct_hash, _leg, _msk, _srv = _ensure_active_account_context()
+    if not acct_hash:
+        return
     positions = mt5.positions_get()
     if positions is None:
         return
 
     active_tickets = {p.ticket for p in positions}
+    if _PENDING_EXIT_PROFILES_RESTORE:
+        load_exit_profiles(active_tickets)
     for old_t in list(POSITION_PROTECTION_MAP.keys()):
         if old_t not in active_tickets:
             POSITION_PROTECTION_MAP.pop(old_t, None)
@@ -1244,6 +1716,9 @@ def check_and_apply_dynamic_exits(be_pips: float, trail_pips: float):
     for old_t in list(POSITION_EXITS.keys()):
         if old_t not in active_tickets:
             POSITION_EXITS.pop(old_t, None)
+            # t20 P1 Görev 3: kapanan pozisyonun planı diskten de düşülür
+            # (stale kayıt sonraki restart'ta canlıya taşınmaz).
+            save_exit_profiles()
     # 2026-10-13: Chandelier durumunu da kapanan ticket'lar için temizle (sızıntı/bilet-reuse önlemi).
     for old_t in list(POSITION_MFE_PIPS.keys()):
         if old_t not in active_tickets:
@@ -1794,6 +2269,7 @@ def sync_with_server(api_base: str):
     acc = mt5.account_info()
     if not acc:
         return False, [], {}, "MT5 hesabı bağlı değil"
+    _ensure_active_account_context(acc.login, getattr(acc, "server", None))
 
     account_data = {
         "login": acc.login,
@@ -1870,6 +2346,9 @@ def sync_with_server(api_base: str):
         # yollarını kırmasın → uygulama sembolüne normalize edilir.
         mapped_sym = to_app_symbol(sym)
         pos_open_ts = int(p.time)
+        # t13 Görev 3: pozisyon bazlı çıkış planı sync yüküne taşınır (POSITION_EXITS
+        # cmd'den doldurulur; alan yoksa 0.0 → backend spec fallback, davranış değişmez).
+        _pos_exit_meta = POSITION_EXITS.get(ticket, {})
         positions.append({
             "ticket": ticket,
             "magic": getattr(p, "magic", None),
@@ -1890,7 +2369,9 @@ def sync_with_server(api_base: str):
             "open_time": datetime.datetime.fromtimestamp(pos_open_ts, datetime.timezone.utc).strftime("%H:%M:%S"),
             "open_ts": pos_open_ts,
             "open_ts_utc": pos_open_ts - server_offset,
-            "s3_signal_atr_pips": float(POSITION_EXITS.get(ticket, {}).get("s3_signal_atr_pips") or 0.0),
+            "be_pips": float(_pos_exit_meta.get("be_pips") or 0.0),
+            "trail_pips": float(_pos_exit_meta.get("trail_pips") or 0.0),
+            "s3_signal_atr_pips": float(_pos_exit_meta.get("s3_signal_atr_pips") or 0.0),
             # Açık pozisyonun strateji etiketi (emir açılışındaki yorum; panel rozet için)
             "strategy_tag": _original_position_tag(p),
         })
@@ -2150,6 +2631,17 @@ def main():
         sys.exit(1)
 
     print("\n[✓] Canlı Köprü Dinleme Döngüsü Başlatıldı. Çıkmak için Ctrl+C'ye basın.\n")
+
+    # t20 P1 Görev 3: köprü restart'ında pozisyon bazlı çıkış planları (BE/Trail)
+    # geri yüklenir — yalnız CANLI pozisyon ticket'larına uyan kayıtlar (stale
+    # filtresi). Alan yoksa dynamic exits mevcut spec fallback'ine düşer (fail-open).
+    try:
+        _live_tickets = {p.ticket for p in (mt5.positions_get() or [])}
+    except Exception:  # noqa: BLE001
+        _live_tickets = None
+    _restored = load_exit_profiles(_live_tickets)
+    if _restored:
+        print(f"[*] 📥 Çıkış planı geri yüklendi: {_restored} pozisyon ({exit_profiles_path().name})")
 
     sync_counter = 0
     last_err_time = 0.0

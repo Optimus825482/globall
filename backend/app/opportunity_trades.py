@@ -91,6 +91,40 @@ NEWS_SUPPORT_SCORE_RELIEF = 0.5    # veri yönü destekliyorsa teknik puan eşi�
 LEVEL_CLEARANCE = 0.8              # karşı seviye en az stop mesafesinin bu katı uzakta olmalı; daha yakınsa LOT küçülür
 LEVEL_HARD_BLOCK = 0.15            # seviye stop mesafesinin %15'inden de yakınsa (neredeyse üstünde) yine de açılmaz
 
+# t13 Görev 2: sinyal karar barı önceliği (bar başlangıcı + tf süresi ≤ şimdi = kapanmış).
+_SIGNAL_BAR_TF_SEC = (("5m", 300), ("15m", 900), ("30m", 1800), ("1h", 3600))
+
+
+def _signal_bar_ts(analysis: Dict[str, Any], now_ts: Optional[float] = None) -> int:
+    """Sinyalin karar bar zamanı (ts): kapanmış son 5m mum (yoksa 15m/30m/1h yedeği).
+
+    FRS tekrar parmak izinin fiyat-bağımsız kimliğidir: karar barı değişmedikçe
+    fiyat kovası ne olursa olsun AYNI tetik sayılır; kapanmış mum değiştiyse
+    (bar_ts farklı) yeni sinyaldir. Kapanmışlık: bar_başlangıcı + tf süresi ≤ şimdi
+    (açık bar sinyal kararı üretemez). Bulunamazsa 0 döner → çağıran eski
+    fiyat-kova moduna düşer (fail-open: eksik kanıt engellemez).
+    """
+    try:
+        candles = analysis.get("candles") or {}
+        now = time.time() if now_ts is None else float(now_ts)
+        for tf, dur in _SIGNAL_BAR_TF_SEC:
+            bars = candles.get(tf) or []
+            best = 0
+            for b in bars:
+                try:
+                    t = int(b.get("time", 0) or 0)  # dict bar (analiz biçimi)
+                except AttributeError:
+                    continue                        # tuple/list tarihsel bar → yok say
+                except (TypeError, ValueError):
+                    continue
+                if t > best and t + dur <= now:
+                    best = t
+            if best:
+                return best
+    except Exception:  # noqa: BLE001 — kimlik üretilemezse 0 (eski moda düş)
+        pass
+    return 0
+
 
 
 def news_effect(calendar: Optional[Dict[str, Any]], symbol: str, bias: str) -> Dict[str, Any]:
@@ -262,6 +296,8 @@ def plan_trade(analysis: Dict[str, Any], scan_row: Optional[Dict[str, Any]], cal
     return {"ok": True, "reason": "tüm kapılar geçti", "plan": {
         "symbol": sym, "direction": bias, "entry_price": price, "sl_pips": round(sl_dist / pip_size, 1),
         "tp_pips": round(tp_dist / pip_size, 1), "atr_pips": round(float(atr) / pip_size, 1), "score": analysis.get("score"),
+        # t13 Görev 2: sinyal kimliği — kapanmış karar barı ts'i (fiyat-bağımsız tekrar parmak izi)
+        "bar_ts": _signal_bar_ts(analysis),
         "news": effect, "retail": retail, "sentiment": sentiment_info,
         "smc": smc_info, "reflection": reflection_info,
         "note": (f"Kullanıcı komutuyla; teknik {bias} ({float(analysis.get('score', 0)):+.1f})" if explicit else
@@ -504,6 +540,118 @@ async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str
                     return
     except Exception as exc:  # noqa: BLE001
         logger.warning("Fırsat seri-SL soğuma kapısı hatası (%s): %s", sym, exc)
+
+    # 6c) FRS tekrar koruması (2026-12-24 Görev 2, ENFORCE): aynı (strateji+sembol+yön+
+    # sinyal-barı) tetik parmak izi `frs_repeat_guard_minutes` penceresi içinde tekrar
+    # teklif edilirse plan üretilmez (ret nedeni "repeat_guard"). t13 Görev 2: kimlik
+    # kapanmış karar barı ts'idir (fiyat-bağımsız) — aynı sinyal fiyat değişince
+    # yeniden kabul edilmez; mum değiştiyse yeni sinyal serbest; bar bulunamazsa eski
+    # fiyat-kova moduna düşer. t20 P1 Görev 1: parmak izindeki skor bandı bileşeni
+    # kaldırıldı — aynı bar içinde skor 3.9→4.0 geçişi artık AYNI kimlik üretir
+    # (mükerrer emir hatası kapandı); `score` alanı uyum için geçilir, kullanılmaz.
+    # Bu nokta `_shadow_repeat_journal` (gölge, ENGELLEMEZ)
+    # çağrısının hemen üstüdür — blok durumunda gölge kaydı/açılış akışı hiç çalışmaz.
+    try:
+        _rg_pip_size = float(spec.get("pip_size") or 0.0)
+        _rg_price = float(plan.get("entry_price") or 0.0) or None
+        try:
+            _raw_bt = plan.get("bar_ts")
+            _rg_bar_ts = int(_raw_bt) if _raw_bt not in (None, "", False) else None
+            if _rg_bar_ts is not None and _rg_bar_ts <= 0:
+                _rg_bar_ts = None
+        except (TypeError, ValueError):
+            _rg_bar_ts = None
+        _rg_blocked, _rg_reason, _rg_fp = fx._frs_repeat_guard_block(
+            sym, plan["direction"], price=_rg_price, pip_size=_rg_pip_size,
+            bar_ts=_rg_bar_ts, score=float(plan.get("score") or 0.0),
+            ekstra={"kanal": "FRS", "sl_pips": plan.get("sl_pips"), "plan_note": str(plan.get("note") or "")[:120]},
+        )
+        if _rg_blocked:
+            skipped.append({"symbol": sym, "reason": _rg_reason or "repeat_guard"})
+            logger.info("FRS tekrar koruması: %s %s sinyali pencere içinde tekrar — plan reddedildi (repeat_guard)",
+                        sym, plan["direction"])
+            return
+    except Exception as exc:  # noqa: BLE001 — koruma hatası fail-open: yanlış blok yerine izin
+        logger.warning("FRS tekrar koruması hatası (%s): %s", sym, exc)
+
+    # 6d) FRS kalite filtreleri (2026-12-24 Görev 6, ENFORCE — yalnız ayarla):
+    # ADX eşiği / HIGH_VOL rejim bloğu / 1h trend hizası, kapanmış 15m-1h mumlardan.
+    # Üç ayar da default KAPALI (Görev 6 simülasyonu tek-kötü-gün ağırlıklı pencere —
+    # 7 günlük ön-kayıt sonucuna bırakıldı) → default'da sıfır maliyet, davranış yok.
+    # Gösterge hesaplanamazsa fail-open: eksik kanıt işlemi kesmez.
+    # Ret nedeni `frs_filter_<ad>` (rapor: reports/fx_roadmap/solutions/t6_frs_filters.md).
+    try:
+        _frs_min_adx = float(getattr(fx._AUTO_SETTINGS, "frs_filter_adx_min", 0.0) or 0.0)
+        _frs_hv = bool(getattr(fx._AUTO_SETTINGS, "frs_filter_highvol_block", False))
+        _frs_htf = bool(getattr(fx._AUTO_SETTINGS, "frs_filter_htf_align", False))
+        if _frs_min_adx > 0.0 or _frs_hv or _frs_htf:
+            from app import forex_research as _fr_res
+
+            def _closed(bars, bucket):
+                """Yalnız kapanmış barlar (bar başlangıcı + kova ≤ şimdi); biçim bozuksa geçer."""
+                out = []
+                for b in bars or []:
+                    try:
+                        t = int(b.get("time", 0) or 0)
+                    except AttributeError:  # tuple/list bar → tarihsel, kapalı varsay
+                        out.append(b)
+                        continue
+                    if t + bucket <= time.time():
+                        out.append(b)
+                return out
+
+            _bars15 = _closed(_fr_res.get_candles(sym, "15m")[0], 900)
+            _bars1h = None
+            if _frs_htf:
+                _bars1h = _closed(_fr_res.get_candles(sym, "1h")[0], 3600)
+            _frs_blocked, _frs_reason = fx.frs_filter_evaluate(sym, plan["direction"], _bars15, _bars1h)
+            if _frs_blocked:
+                skipped.append({"symbol": sym, "reason": _frs_reason})
+                logger.info("FRS kalite filtresi: %s %s planı reddedildi (%s) — 15m bar %d",
+                            sym, plan["direction"], _frs_reason, len(_bars15))
+                return
+    except Exception as exc:  # noqa: BLE001 — filtre hatası fail-open: yanlış blok yerine izin
+        logger.warning("FRS kalite filtreleri hatası (%s): %s", sym, exc)
+
+    # 6b) P0-B/C gölge wiring (2026-12-24): plan üretiminden sonra ortak risk
+    # bütçesi simülasyonu, tekrar kontrolü ve karar günlüğü. Bayraklar
+    # (risk_budget_shadow / decision_journal_enabled) kapalıyken sıfır maliyet;
+    # hiçbiri kararı ENGELLEMEZ (yalnız decision_journal kaydı).
+    try:
+        _ot_pip_size = float(spec.get("pip_size") or 0.0)
+        _ot_price = float(plan.get("entry_price") or 0.0) or None
+        _ot_bar_ts = int(plan.get("bar_ts") or 0) or None
+        _ot_fp = fx._decision_fingerprint(fx.FIRSAT_COMMENT_TAG, sym, plan["direction"], _ot_price, _ot_pip_size,
+                                          bar_ts=_ot_bar_ts, score=float(plan.get("score") or 0.0))
+        _ot_is_repeat = fx._shadow_repeat_journal(
+            symbol=sym, direction=plan["direction"], strategy_tag=fx.FIRSAT_COMMENT_TAG,
+            price=_ot_price, pip_size=_ot_pip_size,
+            bar_ts=_ot_bar_ts, score=float(plan.get("score") or 0.0),
+            ekstra={"kanal": "FRS", "sl_pips": plan.get("sl_pips")},
+        )
+        _ot_lots = 0.0
+        try:
+            _ot_lots = float(fx.scan_lot_estimate(sym, float(plan.get("sl_pips") or 0.0)) or 0.0)
+        except Exception:  # noqa: BLE001 — lot tahmini yoksa min-lot üzerinden simüle edilir
+            _ot_lots = 0.0
+        fx._shadow_risk_evaluate(
+            symbol=sym, direction=plan["direction"], channel="FRS",
+            strategy=str(getattr(fx, "FIRSAT_LABEL", "FRS")), sinyal_id=_ot_fp,
+            sl_pips=float(plan.get("sl_pips") or 0.0),
+            pip_val=float(spec.get("pip_val") or 0.0),
+            lots=_ot_lots, entry_price=_ot_price,
+            ekstra={"kanal": "FRS", "shadow_repeat": bool(_ot_is_repeat),
+                    "plan_tp_pips": plan.get("tp_pips"), "plan_score": plan.get("score")},
+        )
+        fx._journal_decision(
+            sinyal_id=_ot_fp, sembol=sym, yon=plan["direction"],
+            strateji=str(getattr(fx, "FIRSAT_LABEL", "FRS")), fiyat=_ot_price,
+            sl=float(plan.get("sl_pips") or 0.0), ret_nedeni=None, dolum="pending",
+            ekstra={"kanal": "FRS", "shadow_repeat": bool(_ot_is_repeat),
+                    "plan_note": str(plan.get("note") or "")[:200]},
+        )
+    except Exception as exc:  # noqa: BLE001 — gölge wiring ticareti kesmesin
+        logger.debug("FRS gölge wiring hatası (%s): %s", sym, exc)
 
     open_kwargs: Dict[str, Any] = {}
     try:

@@ -19,6 +19,8 @@ def bridge(monkeypatch, tmp_path):
     for timeframe in ('M1', 'M3', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'):
         setattr(broker, f'TIMEFRAME_{timeframe}', 0)
     monkeypatch.setitem(sys.modules, "MetaTrader5", broker)
+    # t20 P1 Görev 3: çıkış planı kalıcılığı testte repo outputs'a yazmasın (hermetik).
+    monkeypatch.setenv("MT5_EXIT_PROFILES_PATH", str(tmp_path / "exit_profiles.json"))
     # The standalone Windows bridge adjusts console encoding during import.
     with monkeypatch.context() as patches:
         patches.setattr(sys, "stdout", SimpleNamespace())

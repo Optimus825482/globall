@@ -24,6 +24,7 @@ os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 import random
 import tempfile
+import threading
 import time
 from app.mt5_outbox import Outbox, new_id
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
@@ -926,7 +927,15 @@ def _scan_lot_size(sym: str, sl_pips: float, balance: float, pip_val: float) -> 
     is_index = any(k in sym.upper() for k in ("US30", "NAS100", "USTEC", "SPX", "JP225", "US2000", "UK100"))
     comm = 7.0 if (len(sym) == 6 and sym[:3].isalpha() and sym[3:].isalpha()) else 0.0
     per_lot_risk = sl_pips * pip_val + comm
-    raw_lots = round(risk_usd / max(0.0001, per_lot_risk), 2)
+    # 2026-12-24 t13 Görev 1 (FRS yolu): kapı YUVARLANMAMIŞ ham lotla çalışır —
+    # motor yoluyla AYNI kapı (`min_lot_risk_gate`), AYRI çağrı noktası. Eski
+    # davranışta round(…, 2) önce yapılıyordu → taban altı ham lot (ör. XAUUSD
+    # 0.006216) 0.01'e yuvarlanıp kapıyı aşıyordu.
+    raw_unrounded = risk_usd / max(0.0001, per_lot_risk)
+    raw_lots = round(raw_unrounded, 2)
+    _ml_ok, _ml_reason, _ml_floor = _minlot_risk_gate_for_candidate(sym, raw_unrounded, per_lot_risk, risk_usd)
+    if not _ml_ok:
+        return None, _ml_reason
     floor_lot = 0.01
     if is_gold:
         ceiling = min(HARD_MAX_GOLD_LOT, _AUTO_SETTINGS.max_gold_lot, max(0.01, round(balance * 0.00006, 2)))
@@ -951,11 +960,18 @@ def _scan_lot_size(sym: str, sl_pips: float, balance: float, pip_val: float) -> 
         lots = round(max(floor_lot, min(round(raw_lots * 10) / 10, ceiling)), 2)
     else:
         lots = round(max(floor_lot, min(raw_lots, ceiling)), 2)
+    # t13 Görev 1: kapı izinli ama ham lot taban (_ml_floor) altındaysa lot tabana
+    # YUKARI çekilir (tavana sığıyorsa) — köprü `raw_lots < min_vol` reddi olmasın.
+    if raw_unrounded < _ml_floor and _ml_floor > 0 and _ml_floor <= float(ceiling):
+        lots = round(max(lots, _ml_floor), 2)
     lots, risk_skip = apply_risk_normalization(sym, lots, sl_pips, pip_val, risk_usd)
     if risk_skip:
         if not floor_lot_respects_budget(floor_lot, sl_pips, pip_val, risk_usd):
             return None, f"stop {sl_pips:.0f} pip ile taban {floor_lot} lot bile risk bütçesini aşıyor"
         lots = floor_lot
+    lots = round_lots_to_volume_grid(sym, lots, ceiling)
+    if lots <= 0:
+        return None, f"MIN_LOT: hesaplanan lot taban/tavan altında ({lots})"
     return lots, ""
 
 
@@ -967,6 +983,32 @@ def scan_lot_estimate(sym: str, sl_pips: float) -> Optional[float]:
     if balance <= 0 or pip_val <= 0 or sl_pips <= 0:
         return None
     return _scan_lot_size(sym, sl_pips, balance, pip_val)[0]
+
+
+def pyramid_entry_gate(same_pnl: float, sl_protected_all: bool) -> Tuple[bool, str]:
+    """P0 piramitleme kapısı (2026-12-24 Görev 3: eşik `<= 0` — saf, test edilebilir).
+
+    Aynı sembol+yönde zaten pozisyon varken yeni katman:
+      * toplam pnl <= 0                   → RET (`pyramid_nonpositive_total`): SL-korunmuş
+        istisna sıfır/negatif toplamda GEÇERLİ DEĞİL. Delik: eski `any()` kontrolü
+        tek bir risksiz pozisyonla (diğeri zarardayken) zarara ekleme izni veriyordu;
+        Görev 3 ile başabaş (0) toplam da ekleme için YETERLİ SAYILMAZ (istisna yok,
+        katı `> 0` şartı — "aynı yönde yeni sinyal + mevcut kârda" kuralı korunur).
+      * toplam pnl > 0 VE TÜM katmanlar risksiz (SL girişe çekilmiş) → İZİN (istisna).
+      * aksi halde mevcut kâr eşiği (+$2.00) aranır.
+
+    Not: "TOPLAM vs SON KATMAN" alternatifi (TOPLAM ≥ eşik VE SON KATMAN > 0)
+    kullanıcı kararına bırakıldı (p0_c raporu); burada yalnız mevcut TOPLAM
+    testi + minimum düzeltme uygulanır.
+    """
+    if same_pnl <= 0.0:
+        return False, (f"pyramid_nonpositive_total: aynı yönde açık pozisyonların toplam pnl'i "
+                       f"sıfır veya negatif (${same_pnl:+.2f}); SL-korunma istisnası uygulanmaz")
+    if sl_protected_all:
+        return True, ""
+    if same_pnl < 2.0:
+        return False, f"mevcut pozisyon henüz yeterli kârda değil (${same_pnl:+.2f} < +$2.00)"
+    return True, ""
 
 
 async def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: float, atr_pips: float,
@@ -1012,15 +1054,24 @@ async def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: 
         if len(same_dir) != len(same_sym):
             return {"ok": False, "reason": "bu sembolde ters yönde zaten açık pozisyon var"}
         if len(same_dir) >= max_pyr:
+            _frs_journal_gate(sym, direction, same_pnl=None,
+                              ret_nedeni=f"aynı yönde maksimum {max_pyr} pozisyon zaten açık")
             return {"ok": False, "reason": f"bu sembolde aynı yönde maksimum {max_pyr} pozisyon zaten açık"}
         same_pnl = sum(float(p.get("pnl_usd", p.get("profit", 0.0)) or 0.0) for p in same_dir)
-        sl_protected = any(
-            (direction == "BUY" and float(p.get("sl_price", p.get("sl", 0.0)) or 0.0) > float(p.get("entry_price", p.get("price_open", 0.0)) or 0.0) > 0)
-            or (direction == "SELL" and 0 < float(p.get("sl_price", p.get("sl", 0.0)) or 0.0) < float(p.get("entry_price", p.get("price_open", 0.0)) or 0.0))
-            for p in same_dir
-        )
-        if not sl_protected and same_pnl < 2.0:
-            return {"ok": False, "reason": f"mevcut pozisyon henüz yeterli kârda değil (${same_pnl:+.2f} < +$2.00)"}
+        # P0 (2026-12-24) deliği düzeltmesi: istisna yalnız TÜM katmanlar risksizken
+        # geçerli — eski `any()` tek risksiz pozisyonla zarara ekleme deliği açıyordu.
+        def _sl_at_entry(p: Dict[str, Any]) -> bool:
+            _sl = float(p.get("sl_price", p.get("sl", 0.0)) or 0.0)
+            _en = float(p.get("entry_price", p.get("price_open", 0.0)) or 0.0)
+            return (direction == "BUY" and _sl > _en > 0) or (direction == "SELL" and 0 < _sl < _en)
+        sl_protected_all = all(_sl_at_entry(p) for p in same_dir)
+        gate_ok, gate_reason = pyramid_entry_gate(same_pnl, sl_protected_all)
+        _frs_journal_gate(sym, direction, same_pnl=same_pnl,
+                          ret_nedeni=(gate_reason or None),
+                          ekstra={"pyramid_sl_protected_all": sl_protected_all,
+                                  "pyramid_exception": bool(gate_ok and same_pnl < 2.0)})
+        if not gate_ok:
+            return {"ok": False, "reason": gate_reason}
     if sl_pips <= 0:
         return {"ok": False, "reason": "stop mesafesi geçersiz"}
     if key in ("EURUSD", "GBPUSD", "NZDUSD", "AUDUSD", "USDCAD", "USDCHF"):
@@ -3119,11 +3170,213 @@ def floor_lot_respects_budget(floor_lot: float, sl_pips: float, pip_val: float, 
     return floor_lot * float(sl_pips) * float(pip_val) <= float(risk_usd) * RISK_HARD_MULT
 
 
+# İşlem bazlı min-lot risk floor guard (2026-12-24 Görev 5).
+# KANIT: köprü `5ebdbff7` (canlı MT5 `symbol_info`) → US2000 volume_min = 1.0.
+# US30/USTEC/XAUUSD volume_min için KANIT EKSİK — 0.01/0.10 KANAAT değeriyle
+# çalışılır; broker volume_step/vendor tablosu eklenmelidir (rapor önerisi).
+_MIN_LOT_ASSUMED: Dict[str, float] = {"US2000": 1.0}
+_DEFAULT_MIN_LOT_ASSUMED = 0.01  # kanıt yoksa kanaat
+
+# Hacim sınırları tablosu (2026-12-24 t20 P1 Görev 2).
+# Kaynak taraması (2026-12-23):
+#   (a) `MetaTrader5` python paketi backend venv'te KURULU DEĞİL
+#       (`importlib.util.find_spec("MetaTrader5")` → None) → tüm semboller için
+#       canlı `symbol_info` volume dump ALINAMADI (MT5'e bağlanılamadı, kanıt yok).
+#   (b) Köprü komut günlüğü (%LOCALAPPDATA%\Globall\mt5-command-journal.sqlite3,
+#       187 command) tarandı: `volume_min` alanı İÇERİLMİYOR (yalnız dolu emirlerin
+#       `filled_volume`'u var — US30 0.1/0.3 fill, FX çiftlerinde 0.01 fill → yalnız
+#       "min ≤ bu değer" üst sınır kanıtı, tam tablo değil).
+#   (c) Hüküm: broker tablosu EKSİK. Aşağıdaki girişler ETİKETLİ varsayımdır;
+#       gerçek `symbol_info` değerleri köprüde her emirde canlı okunur
+#       (mt5_bridge.py:727-729) — tablo yalnız backend min-lot risk kapısının ve
+#       lot ızgarası kontrolünün ön-katman varsayımıdır.
+# src: "bridge" = canlı broker symbol_info kanıtı; "assumed" = kanıt bekleniyor.
+VOLUME_LIMITS: Dict[str, Dict[str, Any]] = {
+    # KANIT (köprü `5ebdbff7` canlı symbol_info): US2000 min = step = 1.0.
+    "US2000": {"min": 1.0, "step": 1.0, "max": None, "src": "bridge"},
+    # KANAAT: köprü günlüğünde 0.1 lot endeks fill'i var (US30) → min ≤ 0.1;
+    # motorun endeks lot yolu da 0.10 taban kullanır (forex.py 11103). Backend
+    # min-lot kapısı broker'ın 0.10 tabanını varsayar (kanıt bekleniyor).
+    "US30": {"min": 0.10, "step": 0.10, "max": None, "src": "assumed"},
+    "NAS100": {"min": 0.10, "step": 0.10, "max": None, "src": "assumed"},
+    "USTEC": {"min": 0.10, "step": 0.10, "max": None, "src": "assumed"},
+    "JP225": {"min": 0.10, "step": 0.10, "max": None, "src": "assumed"},
+    "UK100": {"min": 0.10, "step": 0.10, "max": None, "src": "assumed"},
+    "SPX500": {"min": 0.10, "step": 0.10, "max": None, "src": "assumed"},
+    # KANAAT: XAUUSD 23 Ara vakası taban 0.01; köprü günlüğünde 0.01 XAU fill yok
+    # ama 0.01 FX fill'leri var; XAU tabanı 0.01 varsayımı mevcut davranıştır
+    # (t13 Görev 1 vakası: ham 0.006216 → taban 0.01 riski $12.87).
+    "XAUUSD": {"min": 0.01, "step": 0.01, "max": None, "src": "assumed"},
+}
+# Etiketlenmiş varsayım (bilinmeyen semboller): 0.01 taban / 0.01 adım (kanaat).
+_DEFAULT_VOLUME_LIMITS = {"min": 0.01, "step": 0.01, "max": None, "src": "assumed"}
+
+
+def volume_limits_for(symbol: str) -> Tuple[float, float, Optional[float], str]:
+    """Sembolün (min, step, max, kaynak) hacim sınırlarını döner (t20 P1 Görev 2).
+
+    Tek karar noktası: `VOLUME_LIMITS` girişi → `_MIN_LOT_ASSUMED` → 0.01 kanaat.
+    Bilinmeyen sembol etiketli varsayımıyla döner (`src="assumed"`); köprü her
+    emirde gerçek broker `symbol_info` ile doğrular — buradaki tablo yalnız
+    ön-katman risk kestirimidir.
+    """
+    s = str(symbol or "").upper().strip()
+    entry = VOLUME_LIMITS.get(s)
+    if entry is not None:
+        try:
+            return (float(entry.get("min", 0.01) or 0.01),
+                    float(entry.get("step", 0.01) or 0.01),
+                    (None if entry.get("max") in (None, 0) else float(entry["max"])),
+                    str(entry.get("src") or "assumed"))
+        except (TypeError, ValueError):
+            pass
+    legacy = _MIN_LOT_ASSUMED.get(s)
+    if legacy is not None and float(legacy) > 0:
+        return float(legacy), float(legacy), None, "assumed"
+    d = _DEFAULT_VOLUME_LIMITS
+    return float(d["min"]), float(d["step"]), None, "assumed"
+
+
+def min_lot_for_symbol(symbol: str) -> float:
+    """`min_lot_risk_gate` tabanı: VOLUME_LIMITS → `_MIN_LOT_ASSUMED` → 0.01."""
+    return volume_limits_for(symbol)[0]
+
+
+def round_lots_to_volume_grid(
+    symbol: str,
+    lots: float,
+    lot_ceiling: Optional[float] = None,
+    allow_min_floor: bool = False,
+) -> float:
+    """Lotu tablo `volume_step` ızgarasına AŞAĞI yuvarlar (t20 P1 Görev 2, t27 COZUMLER6).
+
+    Basamak yuvarlaması tek başına miktarı ASLA artırmaz:
+      * lots <= 0 → 0.0.
+      * lots < taban:
+          - allow_min_floor=False (varsayılan): yukarı min_vol'e ÇEKİLMEZ, 0.0 döner
+            (ör. XAUUSD 0.006216 → 0.0; eski round(..., 2) kaynaklı 0.01 açığı kapalı).
+          - allow_min_floor=True (yalnızca `min_lot_risk_gate` onaylı karar):
+            tavana sığıyorsa `min_vol`, aksi halde 0.0 döner.
+      * lots ≥ taban → step ızgarasına floor (`min + floor((lots - min) / step) × step`);
+        `lot_ceiling` verilirse tavan da ızgaraya oturtulur (tavan < min_vol ise 0.0).
+    """
+    try:
+        min_vol, step_vol, _max_src, _src = volume_limits_for(symbol)
+        lots_f = float(lots)
+        if not (math.isfinite(lots_f) and math.isfinite(min_vol) and math.isfinite(step_vol)
+                and min_vol > 0 and step_vol > 0):
+            return 0.0
+        if lots_f <= 0:
+            return 0.0
+        ceil_f: Optional[float] = None
+        if lot_ceiling is not None:
+            raw_ceil = float(lot_ceiling)
+            if not math.isfinite(raw_ceil) or raw_ceil < min_vol:
+                return 0.0
+            ceil_grid = round(min_vol + math.floor((raw_ceil - min_vol) / step_vol + 1e-9) * step_vol, 8)
+            ceil_f = max(min_vol, min(raw_ceil, ceil_grid))
+        if lots_f < min_vol:
+            if allow_min_floor:
+                if ceil_f is None or min_vol <= ceil_f + 1e-9:
+                    return round(min_vol, 8)
+            return 0.0
+        target = min(lots_f, ceil_f) if ceil_f is not None else lots_f
+        steps = math.floor((target - min_vol) / step_vol + 1e-9)
+        return round(min_vol + steps * step_vol, 8)
+    except Exception:  # noqa: BLE001 — bozuk girişte yukarı yuvarlama yapılmaz
+        return 0.0
+
+
+def min_lot_risk_gate(symbol: str, raw_calc_lots: float, effective_risk_denom: float,
+                      risk_usd: float, min_lot_risk_mult: float,
+                      min_lot: Optional[float] = None) -> Tuple[bool, str, float]:
+    """İşlem bazlı min-lot risk floor guard (2026-12-24 Görev 5 — saf, test edilebilir).
+
+    Motor `raw_calc_lots`'u hesapladıktan sonra lot kategori tabanına (0.01/0.10 ...)
+    YUKARI yuvarlanır; köprü ise emri canlı broker tabanına (`volume_min`) yuvarlar
+    (US2000 kanıtı: 1.0). Hesap lot broker tabanının altındaysa GERÇEK lot tabana
+    eşit olur ve taban lotla planlanan zarar `min_lot × effective_risk_denom`
+    (SL×pip_val+komisyon) olur. Bu zarar kâr-bazlı hedef bütçenin
+    (`min_lot_risk_mult × risk_usd`) katından büyükse risk bütçeyle yönetilemez →
+    aday RED (`MINLOT_RISK`). 2026-12-24 Görev 5 kalan kararı: eşik katı
+    `ev_loss_risk_mult` (3.0, EV freninin kendi rolü) yerine özel ayar
+    `min_lot_risk_mult` (default 1.25) kullanır — XAUUSD 23 Ara vakası taban risk
+    bütçenin 1.61 katı iken 3.0 kat eşikle geçiyor, 1.25 ile engellenir. Taban risk
+    kabul edilebilirse lot tabana yuvarlanarak (mevcut davranışla uyumlu) izin verilir.
+
+    2026-12-24 t13 Görev 1: `raw_calc_lots` YUVARLANMAMIŞ ham lot (risk/denom)
+    OLMALIDIR. Eski wiring round(…, 2) SONRASI değeri veriyordu → XAUUSD'de ham
+    0.006216 → 0.01'e yuvarlanıp kapı "taban üstü" deyip geçiyor, gerçek motorda
+    taban 0.01 riski ($12.87 > 1.25×$8) kontrolsüz kalıyordu. Ham değerle kapı
+    tabanın altını doğru görür; izinliysen çağıran lotu tabana YUKARI çeker
+    (köprü volume_min reddine düşmesin). Nihai lot broker volume_step ızgarasında
+    kalır: köprü `symbol_info.volume_step` ile floor'lar (mt5_bridge.py:867-868);
+    t20 P1 Görev 2 ile backend de `VOLUME_LIMITS` tablosu varsayımlarıyla aynı
+    ızgaraya floor'lar (`round_lots_to_volume_grid`) — köprü canlı değeri son karar.
+
+    Döner: (izin, ret_nedeni, etkin_taban_lot). raw ≥ taban → kontrol yok (izin).
+    """
+    s = str(symbol or "").upper()
+    # t20 P1 Görev 2: taban artık VOLUME_LIMITS tablosundan (US2000 kanıt 1.0;
+    # endeksler 0.10 kanaat; diğerleri 0.01 kanaat) — `_MIN_LOT_ASSUMED` uyumluluk
+    # için korunur, tek karar noktası `volume_limits_for`/`min_lot_for_symbol`.
+    _min_lot = float(min_lot) if min_lot is not None else min_lot_for_symbol(s)
+    if (float(raw_calc_lots) >= _min_lot or _min_lot <= 0
+            or float(effective_risk_denom) <= 0 or float(risk_usd) <= 0):
+        return True, "", _min_lot
+    min_lot_risk = _min_lot * float(effective_risk_denom)
+    budget_ceiling = float(min_lot_risk_mult) * float(risk_usd)
+    if min_lot_risk > budget_ceiling:
+        return False, (f"MINLOT_RISK: hesap lot {float(raw_calc_lots):.2f} taban {_min_lot:g} altında; "
+                       f"taban lot riski ${min_lot_risk:.2f} > hedef bütçe × {float(min_lot_risk_mult):g} "
+                       f"(${budget_ceiling:.2f}) — giriş reddedildi (Görev 5)"), _min_lot
+    return True, "", _min_lot
+
+
+def _minlot_risk_gate_for_candidate(symbol: str, raw_calc_lots: float,
+                                    effective_risk_denom: float, risk_usd: float) -> Tuple[bool, str, float]:
+    """Motor boyutlama yolunun TEK karar noktası (ayar kapısı + saf kapı) — test edilebilir.
+
+    `min_lot_risk_guard=False` → ayar kapısı red üretmez (eski davranış); True →
+    `min_lot_risk_gate` (min_lot_risk_mult × risk_usd eşiği) uygulanır.
+    """
+    if not bool(getattr(_AUTO_SETTINGS, "min_lot_risk_guard", False)):
+        return True, "", min_lot_for_symbol(str(symbol or "").upper())
+    return min_lot_risk_gate(symbol, raw_calc_lots, effective_risk_denom, risk_usd,
+                             float(getattr(_AUTO_SETTINGS, "min_lot_risk_mult", 1.25)))
+
+
 def is_entry_hour_blocked(current_utc_hour: int, blocked_hours: List[int]) -> bool:
     """Zayıf saat kalkanı (saf fonksiyon): UTC saati engelli listedeyse True."""
     if not blocked_hours:
         return False
     return int(current_utc_hour) in {int(h) for h in blocked_hours}
+
+
+def effective_exit_pips(pos: Dict[str, Any], spec: Dict[str, Any]) -> Tuple[float, float]:
+    """Pozisyon bazlı BE/Trail önceliği (2026-12-24 t13 Görev 3 — saf, test edilebilir).
+
+    Köprüyle parite: emir cmd'sindeki `be_pips`/`trail_pips` alanları köprüde
+    POSITION_EXITS'e yazılır ve köprünün spec fallback'ini EZER
+    (mt5_bridge.py:1305-1311). Backend paper döngüsü eskiden yalnız `spec`'e
+    bakıyordu → pozisyon alanı taşındığında iki katman farklı eşik kullanıyordu
+    (t7 bulgusu). Pozisyonda alan > 0 ise spec yerine O kullanılır; alan yoksa /
+    bozuksa eski davranış (spec) — S3 vb. alan-taşımayan pozisyonlar değişmez.
+    FRS profil kanıtı: `open_scan_position` cmd'si be=1.0×SL (1.0R kilidi),
+    trail=1.2×SL yazar (forex.py `open_scan_position`, 1091-1095 profili).
+    """
+    be = float(spec.get("be_pips") or 0.0)
+    trail = float(spec.get("trail_pips") or 0.0)
+    try:
+        pos_be = float(pos.get("be_pips", 0.0) or 0.0)
+        pos_trail = float(pos.get("trail_pips", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        pos_be = pos_trail = 0.0
+    if pos_be > 0:
+        be = pos_be
+    if pos_trail > 0:
+        trail = pos_trail
+    return be, trail
 
 
 #: 2026-11-12: JPY dalı ATR genişletmesini HİÇ yapmıyordu (SL 8 / TP 20 sabit) —
@@ -6252,6 +6505,14 @@ class ForexAutoPaperSettings(BaseModel):
     llm_review_fail_open: bool = Field(False, description="LLM yanıt vermez/yavaşsa/bozuksa: False (VARSAYILAN, 2026-11-09) = işlem AÇILMAZ · True = işlem yine açılır (eski davranış). Ölçüm (517 karar): hatalı kararların gölge sonucu -0.17 R, hatasız kararlarınki +0.07 R → hata durumunda işlem açmak kaybettiriyor. Hata oranı %16, medyan gecikme 26 sn.")
     llm_review_min_confidence: int = Field(55, ge=0, le=100, description="Onay için LLM'in minimum güven puanı (altındaki onaylar da engellenir)")
     llm_review_timeout_sec: float = Field(45.0, ge=3.0, le=90.0, description="LLM incelemesi için en fazla bekleme (sn); düşünen modeller 10-35 sn sürebilir (ölçülen p90 ≈ 27 sn). Yedek model varsa bütçenin %75'i ana modele gider (45 sn'de 33.75 sn). Aşılırsa fail-open/closed kuralı uygulanır")
+    decision_journal_enabled: bool = Field(False, description="P0-C karar günlüğü (COZUMLER C.3): motor ve FRS giriş kararlarını (izin + ret, kâr eşiği, same_pnl, tekrar bayrağı) append-only JSONL'e (outputs/decision_journal.jsonl; env DECISION_JOURNAL_FILE) yazar. YALNIZ KAYIT — hiçbir kararı engellemez. Etkinleştirme kullanıcı onayına bağlıdır; varsayılan False.")
+    risk_budget_shadow: bool = Field(False, description="P0-B gölge modu (COZUMLER B): ortak USD küme tavanı + günlük fren + bütçe sert tavanını YALNIZ decision_journal'a kaydeder (ret_nedeni='shadow:<karar>'), ENGELLEMEZ. risk_budget.py saf modülünü kullanır; rezerv defteri her değerlendirmede gerçek açık pozisyonlardan yeniden kurulur. Etkinleştirme kullanıcı onayına bağlıdır; varsayılan False.")
+    frs_repeat_guard_minutes: int = Field(30, ge=0, le=240, description="FRS: aynı sembol+yön tetik parmak izi bu pencerede tekrar teklif edilirse plan reddedilir (0 = kapalı). 2026-12-24 Görev 2.")
+    frs_filter_adx_min: float = Field(0.0, ge=0.0, le=60.0, description="FRS: kapanmış 15m mumlarda ADX(14) bu değerin altındaysa plan reddedilir (0 = kapalı). 2026-12-24 Görev 6 simülasyonu: 22-23 Ara penceresinde engellenen zarar −91,90 > kaçırılan kazanç +43,59, ancak pencere tek-kötü-gün ağırlıklı → default 0.0 (kapalı); 7 günlük ön-kayıt sonucuna bırakıldı (rapor: reports/fx_roadmap/solutions/t6_frs_filters.md).")
+    frs_filter_highvol_block: bool = Field(False, description="FRS: kapanmış 15m mumlarda market_regime HIGH_VOL (ATR14/ATR100 ≥ 1.5) rejimi üretirse plan reddedilir. 2026-12-24 Görev 6 simülasyonu: değerlendirilebilen 25 işlemde hiç HIGH_VOL vakası yok (kanıt yok) → default False.")
+    frs_filter_htf_align: bool = Field(False, description="FRS: 1h trend yönü işlem yönüne kesin tersse plan reddedilir (fail-open: trend yoksa/ölçülemiyorsa engelleme yok). 2026-12-24 Görev 6 simülasyonu: engellenen zarar −10,98 < kaçırılan kazanç +14,63 (t1: ters 2 giriş +3,65) → filtre kazanç keser, default False.")
+    min_lot_risk_guard: bool = Field(True, description="İşlem bazlı min-lot risk kontrolü: minimum lot ile planlanan zarar bütçeyi (min_lot_risk_mult×) aşarsa giriş reddedilir. 2026-12-24 Görev 5.")
+    min_lot_risk_mult: float = Field(1.25, ge=1.0, le=5.0, description="Min lot zorunlu kılınca planlanan zarar bütçenin bu katını aşarsa giriş reddedilir. XAUUSD 23 Ara vakası 1.61× → 1.25× ile engellenir.")
     position_supervisor_mode: str = Field("act", pattern="^(off|log|act)$", description="Açık pozisyon gözetimi: off · log (öneriyi günlüğe yazar) · act (varsayılan: olay öncesi başabaş/risk azaltma, hafta sonu kapama ve AI Pozisyon Doktoru komutlarını uygular)")
     position_supervisor_llm_enabled: bool = Field(True, description="Olay-tetikli AI Pozisyon Doktoru: tez kırılımı/rejim değişimi olunca açık pozisyonu LLM ile yeniden değerlendirir")
     position_supervisor_llm_cooldown_min: int = Field(15, ge=5, le=120, description="Aynı bilet için AI Pozisyon Doktoru soğuma süresi (dakika)")
@@ -6641,6 +6902,502 @@ if _dropped_phantoms:
 # sıfırlaması, ör. btc_min_score). Artık: (a) ayarlar diske yazılır ve startup'ta yüklenir,
 # (b) endpoint kısmi gövdeyi mevcut ayarların üzerine birleştirir.
 _FOREX_SETTINGS_FILE = os.environ.get("FOREX_SETTINGS_FILE") or ""
+
+
+# ── P0-C karar günlüğü + P0-B gölge risk bütçesi (yalnız kayıt; ENGELLEMEZ) ──────────
+# İki ayrı bayrak (ikisi de varsayılan False, kullanıcı onayına bağlı):
+#   decision_journal_enabled → motor/FRS giriş kararlarını JSONL'e yazar (veri toplama)
+#   risk_budget_shadow       → risk_budget.py kurallarını simüle eder, sonucu yazar
+# Bayraklar kapalıyken bu blok sıfır ek maliyet üretir (erken dönüş, import yok).
+_DECISION_JOURNAL: Optional[Any] = None
+_DECISION_JOURNAL_LOCK = threading.Lock()
+_SHADOW_RISK_BUDGET: Optional[Any] = None
+_SHADOW_RISK_LOCK = threading.Lock()
+_SHADOW_PIP_CACHE: Dict[str, float] = {}
+
+#: Gölge aday eşik: ortak USD kümesi tavanı (bakiyenin %3'ü). CANLIYA UYGULANMAZ;
+#: yalnız decision_journal'a karar kaydı üretilir (enforce kullanıcı onayı ister).
+_SHADOW_CLUSTER_CAP_PCT = 0.03
+
+
+def _decision_journal_path() -> str:
+    """Karar günlüğü yolu: env DECISION_JOURNAL_FILE → /data → outputs → tmp
+    (`_settings_store_path` deseni ile aynı öncelik sırası)."""
+    env = str(os.environ.get("DECISION_JOURNAL_FILE") or "").strip()
+    if env:
+        return env
+    cands = [
+        "/data",
+        os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "outputs"),
+        tempfile.gettempdir(),
+    ]
+    for c in cands:
+        try:
+            os.makedirs(c, exist_ok=True)
+            return os.path.join(c, "decision_journal.jsonl")
+        except Exception:  # noqa: BLE001
+            continue
+    return os.path.join(tempfile.gettempdir(), "decision_journal.jsonl")
+
+
+def _get_decision_journal() -> Any:
+    """Tembel tekil DecisionJournal (JSONL append-only; hata toleranslı)."""
+    global _DECISION_JOURNAL
+    if _DECISION_JOURNAL is None:
+        with _DECISION_JOURNAL_LOCK:
+            if _DECISION_JOURNAL is None:
+                from app import decision_journal as _dj
+                _DECISION_JOURNAL = _dj.DecisionJournal(path=_decision_journal_path())
+    return _DECISION_JOURNAL
+
+
+def _normalize_valid_bar_ts(bar_ts: Any) -> Optional[int]:
+    """Yalnız pozitif tam sayı (>0) bar_ts değerini kabul eder; aksi halde None döner."""
+    if bar_ts is None or isinstance(bar_ts, bool):
+        return None
+    try:
+        v = int(bar_ts)
+        return v if v > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _decision_fingerprint(strategy_tag: str, symbol: str, direction: str,
+                          price: Optional[float], pip_size: Optional[float] = None,
+                          bar_ts: Optional[int] = None, score: Optional[float] = None) -> str:
+    """Tetik parmak izi (decision_journal.signal_fingerprint); hata durumunda '' döner.
+
+    t13 Görev 2 → t20 P1 Görev 1: `bar_ts` verildiyse fiyat-ve-skor-bağımsız
+    sinyal kimliği (strateji|sembol|yön|bar_ts — skor bandı bileşeni kaldırıldı:
+    aynı 5m bar içinde 3.9→4.0 geçişi artık AYNI kimlik); verilmediyse eski
+    fiyat-kova modu (geriye uyum — eski çağıranlar davranış değiştirmez).
+    """
+    valid_bar_ts = _normalize_valid_bar_ts(bar_ts)
+    ps = float(pip_size) if pip_size and float(pip_size) > 0 else 0.0001
+    try:
+        from app import decision_journal as _dj
+        return _dj.signal_fingerprint(
+            strategy_tag, symbol, direction, price,
+            price_bucket_pips=_dj.FINGERPRINT_PRICE_BUCKET_PIPS,
+            pip_size=ps,
+            bar_ts=valid_bar_ts, score=score,
+        )
+    except ImportError:
+        # decision_journal.py paket dışı kalırsa repeat guard sessizce düşmemeli!
+        import hashlib
+        try:
+            logger.warning("decision_journal modülü eksik — yerel fallback parmak izi kullanılıyor")
+        except Exception:  # noqa: BLE001
+            pass
+        if valid_bar_ts is not None:
+            raw = "|".join([
+                str(strategy_tag or "").strip().upper(),
+                str(symbol or "").strip().upper(),
+                str(direction or "").strip().upper(),
+                str(valid_bar_ts),
+            ])
+        else:
+            bucket = ""
+            if price is not None and price > 0 and ps > 0:
+                bucket = str(int(round(price / (2.0 * ps))))
+            raw = "|".join([
+                str(strategy_tag or "").strip().upper(),
+                str(symbol or "").strip().upper(),
+                str(direction or "").strip().upper(),
+                bucket,
+            ])
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _journal_decision(
+    *,
+    sinyal_id: str = "",
+    sembol: str = "",
+    yon: str = "",
+    strateji: Optional[str] = None,
+    cmd_id: Optional[str] = None,
+    fiyat: Optional[float] = None,
+    mevcut_kar: Optional[float] = None,
+    sl: Optional[float] = None,
+    lot: Optional[float] = None,
+    risk_bakiyesi: Optional[float] = None,
+    ret_nedeni: Optional[str] = None,
+    dolum: Optional[str] = None,
+    ekstra: Optional[Dict[str, Any]] = None,
+    force: bool = False,
+) -> None:
+    """P0-C: kararı append-only JSONL'e yazar.
+
+    `decision_journal_enabled=True` iken kaydeder (`force=True` gölge yollarının
+    kendi bayrağıyla kaydını kapsar). Günlük hatası ASLA işlem akışını bozmaz.
+    """
+    try:
+        if not force and not bool(getattr(_AUTO_SETTINGS, "decision_journal_enabled", False)):
+            return
+        from app import decision_journal as _dj
+        rec = _dj.DecisionRecord(
+            utc_ts=time.time(), sinyal_id=str(sinyal_id or ""), cmd_id=cmd_id,
+            strateji=strateji, surum="P0-merge-20261224",
+            sembol=str(sembol or ""), yon=str(yon or ""),
+            fiyat=fiyat, mevcut_kar=mevcut_kar, sl=sl, lot=lot,
+            risk_bakiyesi=risk_bakiyesi, ret_nedeni=ret_nedeni, dolum=dolum,
+            ekstra=dict(ekstra or {}),
+        )
+        _get_decision_journal().record(rec)
+    except Exception as exc:  # noqa: BLE001 — günlük hata ticareti kesmesin
+        try:
+            logger.debug("decision_journal kaydı başarısız: %s", exc)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _frs_journal_gate(sym: str, direction: str, *,
+                      same_pnl: Optional[float], ret_nedeni: Optional[str],
+                      ekstra: Optional[Dict[str, Any]] = None) -> None:
+    """FRS kanalının piramit/kâr-eşiği kapı kararını journal'a yazar (yalnız kayıt)."""
+    _journal_decision(
+        sinyal_id=_decision_fingerprint(FIRSAT_COMMENT_TAG, sym, direction, None),
+        sembol=str(sym or ""), yon=str(direction or ""),
+        strateji=FIRSAT_LABEL, mevcut_kar=same_pnl,
+        ret_nedeni=ret_nedeni, dolum=None,
+        ekstra={"kanal": "FRS", **(ekstra or {})},
+    )
+
+
+def _get_shadow_risk_budget() -> Any:
+    """Gölge ortak risk bütçesi yöneticisi (tembel tekil; P0-B).
+
+    Eşikler CANLI davranışı yansıtır: günlük −75 / sembol-gün −85 / 2 SL
+    (kripto 3) — `evaluate_intraday_circuit_breaker` çağrısındaki değerler.
+    Küme tavanı USD %3 gölge adayıdır (`_SHADOW_CLUSTER_CAP_PCT`); kararlar
+    yalnız journal'a yazılır, hiçbir engelleme yapılmaz.
+    """
+    global _SHADOW_RISK_BUDGET
+    if _SHADOW_RISK_BUDGET is None:
+        with _SHADOW_RISK_LOCK:
+            if _SHADOW_RISK_BUDGET is None:
+                from app import risk_budget as _rb
+                _SHADOW_RISK_BUDGET = _rb.RiskBudgetManager(
+                    cluster_caps={"USD": _SHADOW_CLUSTER_CAP_PCT},
+                    total_cap_pct=None,
+                    default_risk_pct=float(getattr(_AUTO_SETTINGS, "risk_per_trade_pct", 1.0)),
+                )
+    return _SHADOW_RISK_BUDGET
+
+
+def _shadow_pip_size(sym: str) -> float:
+    """Sembol pip boyutu (gölge yardımcı; spec okunamazsa 0 döner)."""
+    sym_u = str(sym or "").upper()
+    v = _SHADOW_PIP_CACHE.get(sym_u)
+    if v:
+        return v
+    try:
+        v = float(get_symbol_trading_specs(sym_u).get("pip_size") or 0.0)
+    except Exception:  # noqa: BLE001
+        v = 0.0
+    if v > 0:
+        _SHADOW_PIP_CACHE[sym_u] = v
+    return v
+
+
+def _shadow_risk_evaluate(
+    *,
+    symbol: str,
+    direction: str,
+    channel: str,
+    strategy: Optional[str] = None,
+    sinyal_id: str = "",
+    sl_pips: float,
+    pip_val: float,
+    lots: float,
+    entry_price: Optional[float] = None,
+    sl_price: Optional[float] = None,
+    balance: Optional[float] = None,
+    day_realized: float = 0.0,
+    sym_day_sl: int = 0,
+    sym_day_pnl: float = 0.0,
+    ekstra: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """P0-B gölge risk bütçesi denetimi (YALNIZ KAYIT — akışı engellemez).
+
+    `risk_budget_shadow=True` iken `risk_budget.RiskBudgetManager` ile ortak
+    küme tavanı, bütçe sert tavanı ve günlük fren değerlendirilir; rezerv
+    defteri her çağrıda GERÇEK açık pozisyonlardan yeniden kurulur (restart-
+    uzlaştırma deseni → "aynı para-yön kümesindeki mevcut risk" dahil).
+    Sonuç decision_journal'a `ret_nedeni="shadow:<karar>"` ile yazılır.
+    Bayrak kapalıyken sıfır maliyet (erken dönüş, import yok).
+    """
+    try:
+        if not bool(getattr(_AUTO_SETTINGS, "risk_budget_shadow", False)):
+            return None
+        from app import risk_budget as _rb
+        bal = float(balance) if balance is not None else float(
+            (_MT5_STATE.get("account") or {}).get("balance")
+            or _AUTO_STATE.get("balance") or 0.0)
+        now_ts = time.time()
+        mgr = _get_shadow_risk_budget()
+        recon: List[Dict[str, Any]] = []
+        for p in list(_MT5_STATE.get("open_positions") or []) + list(_AUTO_STATE.get("open_positions") or []):
+            try:
+                p_sym = str(p.get("symbol") or "")
+                p_dir = str(p.get("direction") or "").upper()
+                p_lots = float(p.get("lots", p.get("volume", 0.0)) or 0.0)
+                p_pip_size = float(p.get("pip_size") or 0.0) or _shadow_pip_size(p_sym)
+                p_slp = float(p.get("sl_pips") or 0.0)
+                if p_slp <= 0:
+                    p_sl = float(p.get("sl_price", p.get("sl", 0.0)) or 0.0)
+                    p_en = float(p.get("entry_price", p.get("price_open", 0.0)) or 0.0)
+                    if p_pip_size > 0 and p_en > 0 and p_sl > 0:
+                        p_slp = abs(p_en - p_sl) / p_pip_size
+                if not (p_sym and p_dir in ("BUY", "SELL") and p_lots > 0 and p_slp > 0):
+                    continue
+                recon.append({"symbol": p_sym, "direction": p_dir, "lots": p_lots,
+                              "sl_pips": p_slp, "pip_val": float(p.get("pip_val") or 1.0),
+                              "balance": bal, "ts": now_ts, "channel": str(channel or "?")})
+            except (TypeError, ValueError):
+                continue
+        mgr.reconcile(recon, now_ts=now_ts)
+        req = _rb.RiskRequest(
+            symbol=str(symbol or ""), direction=str(direction or "").upper(),
+            balance=bal, channel=str(channel or "?"), ts=now_ts,
+            sl_pips=float(sl_pips), pip_val=float(pip_val),
+            entry_price=entry_price, sl_price=sl_price, lots_planned=float(lots),
+            risk_budget_usd=bal * float(getattr(_AUTO_SETTINGS, "risk_per_trade_pct", 1.0)) / 100.0,
+        )
+        balances = {"day_realized": float(day_realized or 0.0),
+                    "sym_day_sl": int(sym_day_sl or 0),
+                    "sym_day_pnl": float(sym_day_pnl or 0.0)}
+        res = mgr.reserve_budget(balances, req)
+        _journal_decision(
+            force=True,
+            sinyal_id=str(sinyal_id or ""), sembol=str(symbol or ""), yon=str(direction or ""),
+            strateji=strategy, fiyat=entry_price, sl=float(sl_pips), lot=float(lots),
+            risk_bakiyesi=bal, ret_nedeni=f"shadow:{res.reason_code}",
+            dolum="shadow_ok" if res.ok else "shadow_block",
+            ekstra={**(ekstra or {}),
+                    "shadow_decision": res.reason_code, "shadow_detail": res.reason_detail,
+                    "shadow_planned_risk_usd": round(res.planned_risk_usd, 2),
+                    "shadow_cluster_keys": list(res.cluster_keys),
+                    "shadow_missing_fields": list(res.missing_fields)},
+        )
+        return res.as_dict()
+    except Exception as exc:  # noqa: BLE001 — gölge hatası ticareti kesmesin
+        try:
+            logger.debug("gölge risk bütçesi denetimi hatası (%s): %s", symbol, exc)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+
+def _shadow_repeat_journal(*, symbol: str, direction: str, strategy_tag: str,
+                           price: Optional[float] = None,
+                           pip_size: Optional[float] = None,
+                           bar_ts: Optional[int] = None,
+                           score: Optional[float] = None,
+                           ekstra: Optional[Dict[str, Any]] = None) -> bool:
+    """P0 gölge tekrar koruması (ENGELLEMEZ — p0_c KALDI bulgusu; enforce kullanıcı onayı ister).
+
+    `decision_journal_enabled=True` iken tetik parmak izi hesaplanır, `is_repeat`
+    penceresi sorulur; tekrar vakası `ret_nedeni="shadow_repeat"` ile AYRI kayda
+    yazılır (izinli kararla karışmaz). Dönen: tekrar mı? (yalnız bilgi amaçlı).
+    t13 Görev 2: `bar_ts` varsa fiyat-bağımsız sinyal kimliği kullanılır.
+    """
+    try:
+        if not bool(getattr(_AUTO_SETTINGS, "decision_journal_enabled", False)):
+            return False
+        fp = _decision_fingerprint(strategy_tag, symbol, direction, price, pip_size,
+                                   bar_ts=bar_ts, score=score)
+        if not fp:
+            return False
+        is_rep = bool(_get_decision_journal().is_repeat(fp))
+        if is_rep:
+            _journal_decision(force=True, sinyal_id=fp, sembol=str(symbol or ""),
+                              yon=str(direction or ""), strateji=strategy_tag, fiyat=price,
+                              ret_nedeni="shadow_repeat",
+                              ekstra={**(ekstra or {}), "shadow_repeat": True})
+        return is_rep
+    except Exception as exc:  # noqa: BLE001
+        try:
+            logger.debug("gölge tekrar kontrolü hatası (%s): %s", symbol, exc)
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
+# ── FRS tekrar koruması (2026-12-24 Görev 2 — ENFORCE) ──────────────────────────────
+# `_shadow_repeat_journal`'ın ENGELLEYEN ikizi: pencere içinde aynı (strateji+sembol+
+# yön+sinyal-barı) tetik parmak izi tekrar teklif edilirse plan üretilmez.
+# t13 Görev 2: parmak izi fiyat kovasından GERÇEK sinyal kimliğine (bar_ts) taşındı —
+# aynı sinyal fiyat değişince yeniden kabul edilmiyor (hata (a)); bar_ts değiştiyse
+# (yeni kapanmış mum = yeni koşullar) yeni sinyal serbest (hata (b) karşısında
+# dengeli tanım). t20 P1 Görev 1: skor bandı bileşeni KALDIRILDI — aynı 5m bar
+# içinde skor 3.9→4.0 geçişi iki farklı parmak izi üretip mükerrer emir üretiyordu;
+# artık aynı bar = aynı kimlik (skor yükselmesi aynı sinyalin güçlenmesi). bar_ts
+# yoksa (analiz barı bulunamadı) eski fiyat-kova moduna düşer
+# (geriye uyum + fail-open). Durum iki katman: (1) hafif bellek-içi sözlük —
+# decision_journal_enabled'dan BAĞIMSIZ, her zaman aktif; (2) journal açıkken JSONL
+# geçmişi `is_repeat` ile de sorulur (restart sonrası pencere devamlılığı) ve ret
+# kararı kalıcı kayda yazılır.
+_FRS_REPEAT_SEEN: Dict[str, float] = {}
+_FRS_REPEAT_LOCK = threading.Lock()
+_FRS_REPEAT_GUARD_FORCE = False  # testler için: pytest askısını geçersiz kılar
+
+
+def _frs_repeat_guard_active() -> bool:
+    """Koruma aktif mi? Pytest ortamında otomatik ASKIDA: testler aynı (sembol+yön+
+    fiyat) tetiği izole senaryolarda bilinçli olarak tekrar açar; bellek-içi durumun
+    testler ARASI sızması tüm paketi kırar. `conftest.py` notundaki
+    `PYTEST_CURRENT_TEST` deseni (ayar kalıcılığı) ile aynı yaklaşım; üretimde
+    etkisi yoktur. `_FRS_REPEAT_GUARD_FORCE=True` (Görev-2 testleri) askıyı geçer.
+    """
+    if _FRS_REPEAT_GUARD_FORCE:
+        return True
+    return not os.environ.get("PYTEST_CURRENT_TEST")
+
+
+def _frs_repeat_guard_block(
+    symbol: str,
+    direction: str,
+    *,
+    price: Optional[float] = None,
+    pip_size: Optional[float] = None,
+    strategy_tag: Optional[str] = None,
+    bar_ts: Optional[int] = None,
+    score: Optional[float] = None,
+    ekstra: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str, str]:
+    """FRS tekrar koruması (ENFORCE — Görev 2): pencere içinde tekrar tetik → plan RET.
+
+    t13 Görev 2 → t20 P1 Görev 1: parmak izi fiyat-ve-skor-bağımsız sinyal kimliğidir
+    (strateji|sembol|yön|sinyal_bar_ts) — fiyat VE skor bandı bileşeni YOK:
+      * aynı sinyal (aynı kapanmış karar barı) fiyat hareket etse VE/VEYA skor
+        3.9→4.0 gibi bant değiştirse bile RET (eski skor bandı aynı bar içinde
+        mükerrer emir üretiyordu — t20 P1 hata kaydı);
+      * bar_ts değiştiyse (yeni kapanmış mum) yeni koşulların sinyali sayılır →
+        İZİN — gerçekten yeni sinyal yanlış bloklanmıyor (hata (b) dengesi).
+    `bar_ts` yoksa (plan karar barı bulunamadı) eski fiyat-kova moduna düşer
+    (geriye uyum). `frs_repeat_guard_minutes` = 0 → koruma kapalı (fail-open).
+    Parmak izi üretilemedi → yanlış blok yerine İZİN (eksik kanıt engellemez).
+    Yeni bağımsız sinyaller (farklı sembol/yön veya pencere dışı) serbest; UTC
+    günü değişimi pencereyi SIFIRLAMAZ (pencere sürekli).
+
+    Blok kaydı `decision_journal_enabled` açıksa `ret_nedeni="repeat_guard"` ile
+    JSONL'e yazılır (journal kapalıyken yalnız bellek-içi sözlük çalışır).
+    Döner: (bloklandi_mi, ret_nedeni, sinyal_id).
+    """
+    tag = strategy_tag or FIRSAT_COMMENT_TAG
+    minutes = int(getattr(_AUTO_SETTINGS, "frs_repeat_guard_minutes", 30) or 0)
+    if minutes <= 0 or not _frs_repeat_guard_active():
+        return False, "", ""
+    safe_bar_ts = _normalize_valid_bar_ts(bar_ts)
+    fp = _decision_fingerprint(tag, symbol, direction, price, pip_size,
+                               bar_ts=safe_bar_ts, score=score)
+    if not fp:
+        return False, "", ""
+    _fp_meta = {"fp_mode": "bar_ts" if safe_bar_ts else "price_bucket",
+                "bar_ts": safe_bar_ts}
+    window_sec = float(minutes) * 60.0
+    now_ts = time.time()
+    try:
+        # Kalıcı geçmiş (journal açıkken): restart sonrası pencere devamlılığı.
+        if bool(getattr(_AUTO_SETTINGS, "decision_journal_enabled", False)) and \
+                _get_decision_journal().is_repeat(fp, now_ts=now_ts, window_sec=window_sec):
+            _journal_decision(
+                sinyal_id=fp, sembol=str(symbol or ""), yon=str(direction or ""),
+                strateji=tag, fiyat=price, ret_nedeni="repeat_guard", dolum="rejected",
+                ekstra={"kanal": "FRS", "repeat_guard": True, "guard_window_min": minutes,
+                        "guard_state": "journal", **_fp_meta, **(ekstra or {})},
+            )
+            return True, "repeat_guard", fp
+    except Exception as exc:  # noqa: BLE001 — kalıcı geçmiş okunamazsa bellek-içi ile devam
+        logger.debug("FRS tekrar koruması (JSONL) hatası (%s): %s", symbol, exc)
+    with _FRS_REPEAT_LOCK:
+        cutoff = now_ts - window_sec
+        for k in [k for k, ts in _FRS_REPEAT_SEEN.items() if ts < cutoff]:
+            _FRS_REPEAT_SEEN.pop(k, None)  # pencere dışı eski kayıtları temizle
+        last_ts = _FRS_REPEAT_SEEN.get(fp)
+        blocked = last_ts is not None and last_ts >= cutoff
+        if not blocked:
+            _FRS_REPEAT_SEEN[fp] = now_ts  # yalnız İLK (izinli) tetik kaydedilir; blok pencereyi uzatmaz
+    if blocked:
+        _journal_decision(
+            sinyal_id=fp, sembol=str(symbol or ""), yon=str(direction or ""),
+            strateji=tag, fiyat=price, ret_nedeni="repeat_guard", dolum="rejected",
+            ekstra={"kanal": "FRS", "repeat_guard": True, "guard_window_min": minutes,
+                    "guard_state": "memory", **_fp_meta, **(ekstra or {})},
+        )
+        return True, "repeat_guard", fp
+    return False, "", fp
+
+
+# ---------------------------------------------------------------------------
+# FRS kalite filtreleri (2026-12-24 Görev 6) — saf değerlendirme + ayar kapıları.
+# Simülasyon (rapor: reports/fx_roadmap/solutions/t6_frs_filters.md,
+# veri: reports/fx_roadmap/solutions/t6_filter_sim.csv) 22-23 Ara penceresinde
+# ADX20/momentum için "engellenen zarar > kaçırılan kazanç" gösterdi; ancak pencere
+# tek-kötü-gün (23 Ara) ağırlıklı olduğundan TÜM filtreler default KAPALI açıldı ve
+# 7 günlük ön-kayıt (preregister) sonucuna bırakıldı. Gösterge hesaplanamazsa
+# fail-open: eksik kanıt işlemi sessizce kesmez.
+# ---------------------------------------------------------------------------
+
+
+def frs_adx15_from_bars(bars15m: Any) -> Optional[float]:
+    """Kapanmış 15m mumlardan ADX(14) (market_regime._adx ile aynı hesap).
+
+    ``market_regime.LOOKBACK`` bar penceresiyle sınırlandırılır (rejim
+    hesabıyla aynı pencere). Yetersiz (<2×14+1) veya bozuk bar → None (fail-open).
+    """
+    from app import market_regime as _mr
+    norm = _mr.normalize_bars(bars15m or [])
+    if len(norm) < 2 * _mr.ADX_PERIOD + 1:
+        return None
+    norm = norm[-_mr.LOOKBACK:]
+    adx = _mr._adx([h for h, _, _ in norm], [l for _, l, _ in norm], [c for _, _, c in norm],
+                   _mr.ADX_PERIOD)
+    return round(float(adx), 2) if math.isfinite(adx) else None
+
+
+def frs_filter_evaluate(symbol: str, direction: str, bars15m: Any,
+                        bars1h: Any = None) -> Tuple[bool, str]:
+    """FRS kalite filtreleri (Görev 6 — saf; ayar kapıları burada okunur).
+
+    Kapanmış 15m/1h mumlardan:
+      * ``frs_filter_adx_min``  : ADX(14) < eşik → ret ``frs_filter_adx_min`` (0 = kapalı)
+      * ``frs_filter_highvol_block`` : market_regime HIGH_VOL → ret ``frs_filter_highvol``
+      * ``frs_filter_htf_align``: 1h trend işlem yönüne kesin ters → ret ``frs_filter_htf_align``
+
+    Fail-open: ADX None (yetersiz bar), rejim UNKNOWN, 1h trend_side None → o filtre
+    engellemez. Üç ayar da kapalıysa (default) hiç hesap yapılmaz → (False, "").
+    """
+    d = str(direction or "").upper()
+    min_adx = float(getattr(_AUTO_SETTINGS, "frs_filter_adx_min", 0.0) or 0.0)
+    hv_block = bool(getattr(_AUTO_SETTINGS, "frs_filter_highvol_block", False))
+    htf_align = bool(getattr(_AUTO_SETTINGS, "frs_filter_htf_align", False))
+    if min_adx <= 0.0 and not hv_block and not htf_align:
+        return False, ""
+    from app import market_regime as _mr
+    if min_adx > 0.0 or hv_block:
+        try:
+            if min_adx > 0.0:
+                adx = frs_adx15_from_bars(bars15m)
+                if adx is not None and adx < min_adx:
+                    return True, "frs_filter_adx_min"
+            if hv_block:
+                feats = _mr.compute_features(bars15m or [])
+                if str(feats.get("regime") or "") == _mr.REGIME_HIGH_VOL:
+                    return True, "frs_filter_highvol"
+        except Exception:  # noqa: BLE001 — gösterge hatası fail-open
+            pass
+    if htf_align:
+        try:
+            tside = _mr.compute_features(bars1h or []).get("trend_side")
+            if tside is not None and str(tside) != d and d in ("BUY", "SELL"):
+                return True, "frs_filter_htf_align"
+        except Exception:  # noqa: BLE001 — HTF hatası fail-open
+            pass
+    return False, ""
 
 
 def _settings_store_path() -> str:
@@ -7982,8 +8739,9 @@ async def _forex_auto_paper_loop():
                         base_trail=_AUTO_SETTINGS.trailing_stop_pips,
                         atr_pips=atr_pips,
                     )
-                    eff_be_pips = spec["be_pips"]
-                    eff_trail_pips = spec["trail_pips"]
+                    # t13 Görev 3: pozisyon alanları (be_pips/trail_pips, FRS cmd yazar)
+                    # varsa spec'i ezer; alan yoksa eski davranış (köprü paritesi).
+                    eff_be_pips, eff_trail_pips = effective_exit_pips(pos, spec)
 
                     # PnL hesapla — pip başına USD değeri sembol spec'inden alınır
                     # (BTCUSD/ETHUSD/endeks/petrol için pip_val 1.0; sabit 10.0 → 10x hatalıydı)
@@ -10444,7 +11202,46 @@ async def _forex_auto_paper_loop():
                 _btc_cap = (cand.get("regime_decision") or {}).get("btc_budget_factor")
                 if sym == "BTCUSD" and _btc_cap is not None:
                     risk_usd = min(risk_usd, active_bal * sym_risk_pct / 100.0) * _btc_cap
-                raw_calc_lots = round(risk_usd / effective_risk_denom, 2)
+                # 2026-12-24 t13 Görev 1: min-lot kapısı YUVARLANMAMIŞ ham lotla çalışır.
+                # Eski davranışta `round(…, 2)` ÖNCE yapılıyordu (XAUUSD vakası:
+                # 8/1287 = 0.006216 → 0.01) ve kapı yuvarlanmış değeri görüyordu →
+                # motor 0.01'i "taban üstü" sayıp geçiyor, test 4 ondalıklı ham
+                # değerle reddediyordu (test-motor çelişkisi). Kapı ham değeri görür;
+                # izin verirse lot tabana YUKARI çekilir (aşağıda, tavana sığıyorsa).
+                raw_unrounded = risk_usd / effective_risk_denom
+                raw_calc_lots = round(raw_unrounded, 2)
+
+                # 8a2. İşlem bazlı min-lot risk floor guard (2026-12-24 Görev 5, ENFORCE):
+                # hesap lot broker tabanının altındaysa köprü lotu tabana YUKARI yuvarlar;
+                # taban lotun SL riski bütçenin min_lot_risk_mult katını aşıyorsa
+                # aday red edilir (köprü `5ebdbff7` min-lot reddinin backend ön katmanı:
+                # emir kuyruğuna hiç yazılmaz).
+                _ml_bump_to_floor = False
+                if getattr(_AUTO_SETTINGS, "min_lot_risk_guard", False):
+                    _ml_ok, _ml_reason, _ml_floor = _minlot_risk_gate_for_candidate(
+                        sym, raw_unrounded, effective_risk_denom, risk_usd)
+                    if not _ml_ok:
+                        if now_ts - _LAST_CANDIDATE_LOG_TIME.get(f"{sym}_minlot", 0) > 30.0:
+                            _LAST_CANDIDATE_LOG_TIME[f"{sym}_minlot"] = now_ts
+                            _log_auto_decision(
+                                "GATE",
+                                f"[{cand['display']}][{_c_strat_lbl}] {_ml_reason}",
+                                symbol=sym,
+                                strategy=_c_strat,
+                                strategy_label=_c_strat_lbl,
+                                metadata={"gate": "MINLOT_RISK",
+                                          "entry_source": str(cand.get("entry_source", "")),
+                                          "raw_calc_lots": float(raw_calc_lots),
+                                          "raw_unrounded": round(float(raw_unrounded), 6),
+                                          "min_lot_assumed": float(_ml_floor),
+                                          "risk_usd": round(float(risk_usd), 2),
+                                          "effective_risk_denom": round(float(effective_risk_denom), 2)},
+                            )
+                        continue
+                    # Kapı izin verdi ama ham lot tabanın altındaysa nihai lot tabana
+                    # çekilir (köprü `raw_lots < min_vol` reddine düşmesin; köprü
+                    # 5ebdbff7/2026-12-24: taban altı istek YUKARI yuvarlanmaz, RED edilir).
+                    _ml_bump_to_floor = bool(raw_unrounded < _ml_floor)
 
                 # Dinamik Lot & Risk Hesaplama (Modalda belirlenen risk yüzdesine göre)
                 is_index = ("NAS" in sym or "USTEC" in sym or "US30" in sym or "SPX" in sym)
@@ -10489,7 +11286,19 @@ async def _forex_auto_paper_loop():
                     is_cross_fx = len(sym) == 6 and any(k in sym for k in ("CAD", "CHF", "NZD", "AUD"))
                     lot_ceiling = min(0.75 if is_cross_fx else HARD_MAX_FOREX_LOT, _AUTO_SETTINGS.max_forex_lot, bal_fx_cap)
                     mt5_lots = max(0.01, min(raw_calc_lots, lot_ceiling))
-                mt5_lots = round(mt5_lots, 2)
+                # t13 Görev 1: kapı izniyle tabana çekme — nihai lot broker volume_step
+                # ızgarasında kalır. NİHAİ lot broker volume_step'e köprüde floor'lanır
+                # (mt5_bridge.py:867-868, `symbol_info.volume_step` gerçek değer).
+                # t20 P1 Görev 2: backend de TABLO (VOLUME_LIMITS) varsayımlarıyla
+                # aynı ızgaraya floor'lar — köprü `istenen lot broker minimumunun
+                # altında / ızgara dışı` ret'ini önceden yakalar. Tablo değeri broker
+                # gerçek değerinden farklıysa köprünün canlı floor'u kazanan son
+                # karardır (backend yalnız ön-katman).
+                if _ml_bump_to_floor and _ml_floor > 0:
+                    _bumped = max(mt5_lots, _ml_floor)
+                    if _bumped <= float(lot_ceiling) + 1e-9:
+                        mt5_lots = round(_bumped, 2)
+                mt5_lots = round_lots_to_volume_grid(sym, mt5_lots, lot_ceiling)
 
                 # 8b. Risk Normalizasyonu: ATR ile genişleyen SL'de lot tavanı risk
                 # bütçesini aşabilir (gerçek örnek: US30 0.20 lot × 81.7 pip = %1.6).
@@ -10525,7 +11334,9 @@ async def _forex_auto_paper_loop():
                     from app.market_regime import cap_btc_lots
                     mt5_lots = cap_btc_lots(mt5_lots, sl_pips, pip_val, risk_usd)
                     risk_skip = risk_skip or mt5_lots <= 0
-                if risk_skip:
+                if not risk_skip and mt5_lots > 0:
+                    mt5_lots = round_lots_to_volume_grid(sym, mt5_lots, lot_ceiling)
+                if risk_skip or mt5_lots <= 0:
                     if now_ts - _LAST_CANDIDATE_LOG_TIME.get(f"{sym}_risk", 0) > 30.0:
                         _LAST_CANDIDATE_LOG_TIME[f"{sym}_risk"] = now_ts
                         _log_auto_decision(
@@ -10654,6 +11465,41 @@ async def _forex_auto_paper_loop():
 
                 if _entry_indicator_bar_stale(sym, time.time()):
                     continue
+                # P0-B/C gölge wiring (2026-12-24): ortak risk bütçesi simülasyonu
+                # ve karar günlüğü — bayraklar (risk_budget_shadow /
+                # decision_journal_enabled) kapalıyken sıfır maliyet, akışı
+                # ENGELLEMEZ (yalnız decision_journal kaydı).
+                if getattr(_AUTO_SETTINGS, "risk_budget_shadow", False) or getattr(_AUTO_SETTINGS, "decision_journal_enabled", False):
+                    _entry_fp = _decision_fingerprint(candidate_comment_tag(cand), sym, direction, entry_p, spec["pip_size"])
+                    _sym_day_trades_sh = [
+                        ct for ct in _AUTO_STATE.get("closed_trades", [])
+                        if str(ct.get("symbol", "")).upper() == sym
+                        and int(float(ct.get("closed_at_ts", 0.0) or 0.0) // 86400) == cur_day_id
+                    ]
+                    _sym_day_sl_sh = sum(
+                        1 for ct in _sym_day_trades_sh
+                        if str(ct.get("reason", "")).upper() == "SL" and float(ct.get("pnl_usd", 0.0) or 0.0) < 0
+                    )
+                    _sym_day_pnl_sh = sum(float(ct.get("pnl_usd", 0.0) or 0.0) for ct in _sym_day_trades_sh)
+                    _sh_bal = float((_MT5_STATE.get("account") or {}).get("balance") or _AUTO_STATE.get("balance") or 0.0)
+                    _shadow_risk_evaluate(
+                        symbol=sym, direction=direction, channel=str(_c_strat or "?"),
+                        strategy=str(_c_strat_lbl or _c_strat or ""), sinyal_id=_entry_fp,
+                        sl_pips=float(sl_pips), pip_val=float(pip_val), lots=float(mt5_lots),
+                        entry_price=float(entry_p or 0.0) or None,
+                        balance=_sh_bal, day_realized=float(day_realized_now or 0.0),
+                        sym_day_sl=int(_sym_day_sl_sh), sym_day_pnl=float(_sym_day_pnl_sh),
+                        ekstra={"kanal": str(_c_strat or "?"), "score": float(cand.get("score") or 0.0)},
+                    )
+                    _journal_decision(
+                        sinyal_id=_entry_fp, sembol=sym, yon=direction,
+                        strateji=str(_c_strat or None), fiyat=float(entry_p or 0.0) or None,
+                        sl=float(sl_pips), lot=float(mt5_lots), risk_bakiyesi=_sh_bal,
+                        ret_nedeni=None, dolum="pending",
+                        ekstra={"kanal": str(_c_strat or "?"),
+                                "strategy_label": str(_c_strat_lbl or ""),
+                                "risk_usd": round(float(mt5_lots) * float(sl_pips) * float(pip_val), 2)},
+                    )
                 # IC Markets MT5 bağlıysa doğrudan MT5 emir kuyruğuna ekle
                 if _MT5_STATE.get("connected") and _MT5_STATE.get("auto_trade"):
                     if _non_demo_live_blocked((_MT5_STATE.get("account") or {}).get("server")):

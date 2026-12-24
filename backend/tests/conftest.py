@@ -18,6 +18,15 @@ from unittest.mock import MagicMock
 # Modüller içe aktarılmadan ÖNCE kalıcılık kapatılır.
 os.environ.setdefault("FOREX_SETTINGS_DISABLE_PERSIST", "1")
 
+# t20 P1 Görev 3: köprü çıkış-planı kalıcılığı (`exit_profiles.json`) testte repo
+# `outputs/`'a yazmasın (hermetik) — bridge testleri kendi tmp yollarını set etmezse
+# bu genel geçici konum kullanılır.
+os.environ.setdefault(
+    "MT5_EXIT_PROFILES_PATH",
+    os.path.join(os.environ.get("TEMP") or os.environ.get("TMP") or os.path.expanduser("~"),
+                 "t20_p1_exit_profiles.json"),
+)
+
 def _make_mt5_stub():
     """Gerçek MetaTrader5 sabitleriyle (tamsayı) yer tutucu modül.
 
