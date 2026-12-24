@@ -6446,7 +6446,7 @@ def _apply_canli_sabitler(settings: "ForexAutoPaperSettings") -> "ForexAutoPaper
     settings.fvg_pullback_enabled = CANLI_FVG_ENABLED
     if not settings.fvg_symbols:
         settings.fvg_symbols = list(CANLI_FVG_SYMBOLS)
-    settings.correlation_guard = True
+    # correlation_guard panelden kullanici tarafindan acilip kapatilabilir; zorla True yapilmaz.
     return settings
 
 

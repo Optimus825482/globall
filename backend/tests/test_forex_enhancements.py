@@ -1591,6 +1591,20 @@ class TestChandelierEntryAtrParity(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(forced_off.ls_enabled)
         self.assertEqual(list(forex.CANLI_CLASSIC_SYMBOLS), ["XAUUSD", "BTCUSD", "AUDUSD", "AUDCAD"])
 
+    def test_correlation_guard_can_be_disabled_via_settings(self):
+        """Panelden korelasyon kalkani kapatildiginda _apply_canli_sabitler geri True yapmamali."""
+        s_off = forex.ForexAutoPaperSettings(correlation_guard=False)
+        forex._apply_canli_sabitler(s_off)
+        self.assertFalse(s_off.correlation_guard)
+
+        s_on = forex.ForexAutoPaperSettings(correlation_guard=True)
+        forex._apply_canli_sabitler(s_on)
+        self.assertTrue(s_on.correlation_guard)
+
+        merged_off = forex.merge_settings_payload({"correlation_guard": False})
+        forex._apply_canli_sabitler(merged_off)
+        self.assertFalse(merged_off.correlation_guard)
+
         # (c) Sabitlerin kendisi kanıtlanmış değerler olmalı (sessiz kayma yakalanır)
         # 2026-11-09: 0.3 → 0.1. Aynı 14 gün XAU+BTC replay'inde net $62,020→$101,357,
         # PF 1.93→2.47, maxDD aynı (~3.5k $), BE→TRAIL kayması 299/395 → 25/706.
