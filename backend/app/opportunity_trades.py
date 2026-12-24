@@ -643,12 +643,26 @@ async def _open_verified(fx: Any, sym: str, plan: Dict[str, Any], spec: Dict[str
             ekstra={"kanal": "FRS", "shadow_repeat": bool(_ot_is_repeat),
                     "plan_tp_pips": plan.get("tp_pips"), "plan_score": plan.get("score")},
         )
+        _ot_extra = {"kanal": "FRS", "shadow_repeat": bool(_ot_is_repeat),
+                     "plan_note": str(plan.get("note") or "")[:200]}
+        # 2026-12-24 B-6 onaylı salt-kayıt eki: karar barı KAPANMIŞ mum olduğundan
+        # (bar_ts + tf <= şimdi) kapanış zamanı ms olarak ekstra'ya yazılır.
+        try:
+            if _ot_bar_ts:
+                _now_s = time.time()
+                for _tf_name, _dur in _SIGNAL_BAR_TF_SEC:
+                    if _ot_bar_ts + int(_dur) <= _now_s:
+                        _ot_extra["m5_last_closed_bar_ts_utc_ms"] = int(
+                            (_ot_bar_ts + int(_dur)) * 1000)
+                        _ot_extra["m5_signal_bar_tf"] = str(_tf_name)
+                        break
+        except Exception:  # noqa: BLE001 — kanıt eksikliği kaydı engellemez
+            pass
         fx._journal_decision(
             sinyal_id=_ot_fp, sembol=sym, yon=plan["direction"],
             strateji=str(getattr(fx, "FIRSAT_LABEL", "FRS")), fiyat=_ot_price,
             sl=float(plan.get("sl_pips") or 0.0), ret_nedeni=None, dolum="pending",
-            ekstra={"kanal": "FRS", "shadow_repeat": bool(_ot_is_repeat),
-                    "plan_note": str(plan.get("note") or "")[:200]},
+            ekstra=_ot_extra,
         )
     except Exception as exc:  # noqa: BLE001 — gölge wiring ticareti kesmesin
         logger.debug("FRS gölge wiring hatası (%s): %s", sym, exc)

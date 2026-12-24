@@ -7037,6 +7037,45 @@ def _journal_decision(
         if not force and not bool(getattr(_AUTO_SETTINGS, "decision_journal_enabled", False)):
             return
         from app import decision_journal as _dj
+        # 2026-12-24 B-6 (kullanıcı onaylı salt-kayıt eki): karar-anı kanıt
+        # alanları `ekstra` içine yazılır. Emir/karar davranışı DEĞİŞMEZ;
+        # alanlar yalnız kayıt zenginliğidir (H1/H2 karar-anı kanıtı için).
+        # Dolum sonrası kotasyon burada ÜRETİLMEZ: bid/ask yalnız karar anındaki
+        # canlı tick önbelleğinden alınır; yoksa alan yazılmaz (kanıt eksik).
+        try:
+            _e = dict(ekstra or {})
+            _e.setdefault("decision_ts_utc_ms", int(time.time() * 1000))
+            _app = canonical_symbol(str(sembol or "")) or str(sembol or "")
+            _tk = _TICK_CACHE.get(_app) or {}
+            _bid = float(_tk.get("bid") or 0.0)
+            _ask = float(_tk.get("ask") or 0.0)
+            if _bid > 0 and _ask > 0 and _ask >= _bid:
+                _e.setdefault("decision_bid", _bid)
+                _e.setdefault("decision_ask", _ask)
+                _qt = _tk.get("updated_at")
+                if _qt:
+                    try:
+                        _e.setdefault("decision_quote_ts_utc_ms", int(float(_qt) * 1000))
+                    except (TypeError, ValueError):
+                        pass
+            if fiyat is not None and float(fiyat) > 0:
+                _e.setdefault("planned_entry_price", float(fiyat))
+                _slv = float(sl or 0.0)
+                if _slv > 0:
+                    try:
+                        _pip = float(get_symbol_trading_specs(str(sembol or "")).get("pip_size") or 0.0)
+                    except Exception:  # noqa: BLE001 — spec okunamazsa kanıt yazılmaz
+                        _pip = 0.0
+                    if _pip > 0:
+                        _sign = -1.0 if str(yon or "").upper() == "BUY" else 1.0
+                        _e.setdefault("planned_sl_price", float(fiyat) + _sign * _slv * _pip)
+                        _e.setdefault("planned_sl_source", "entry_pm_sl_pips")
+            _sha = _dj.backend_git_sha()
+            if _sha:
+                _e.setdefault("backend_git_sha", _sha)
+            ekstra = _e
+        except Exception:  # noqa: BLE001 — kanıt eksikliği kaydı engellemez
+            pass
         rec = _dj.DecisionRecord(
             utc_ts=time.time(), sinyal_id=str(sinyal_id or ""), cmd_id=cmd_id,
             strateji=strateji, surum="P0-merge-20261224",

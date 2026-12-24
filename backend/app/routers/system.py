@@ -49,6 +49,15 @@ async def health():
     # (kimlik doğrulamalı) ile `market.data_freshness` üzerinden verilir.
     # Liveness, tazelik KOŞULU üzerinden karar verirse, veri geciktiğinde
     # yeniden başlatma tetiklenir — bu da aracın kurtarılmasını engeller.
+    # 2026-12-24 (kullanıcı onaylı B-6 sürüm kanıtı): yalnız EK alan — liveness
+    # sözleşmesi korunur (tazelik koşulu EKLENMEZ, davranış değişmez). SHA yoksa
+    # None döner → `BACKEND_VERSION_UNPROVEN`. Dağıtımda kanıt için Coolify'da
+    # BACKEND_GIT_SHA ortam değişkeni set edilmelidir.
+    try:
+        from app.decision_journal import backend_git_sha as _backend_git_sha
+        _git_sha = _backend_git_sha()
+    except Exception:  # noqa: BLE001 — kanıt yoksa health yine 200 döner
+        _git_sha = None
     return {
         "status": "alive",
         "mode": "paper", "market_data": f"{config.EXCHANGE}_public",
@@ -59,6 +68,8 @@ async def health():
         # (hangi sembollerde pozisyon var) sızdırılmamalı. Yalnız sayı verilir;
         # sembol listesi kimlik doğrulamalı /api/positions'tan alınır.
         "open_position_count": len(getattr(analyzer, "positions", {}) or {}),
+        # Sürüm kanıtı (B-6): kimlikli SHA; None = kanıt yok.
+        "git_sha": _git_sha,
     }
 
 @router.get("/api/system/health")

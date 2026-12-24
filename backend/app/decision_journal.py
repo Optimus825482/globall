@@ -104,6 +104,34 @@ class DecisionRecord:
         )
 
 
+def backend_git_sha() -> Optional[str]:
+    """Çalışan backend sürüm kanıtı (salt-okunur, ASLA hata fırlatmaz).
+
+    Öncelik: 1) `BACKEND_GIT_SHA` ortam değişkeni (dağıtım kanıtı — Coolify
+    deployment'ta set edilmelidir), 2) yerel çalışma ağacında `git rev-parse
+    HEAD` (yerel koşuda kanıt), 3) None → kanıt yok (`BACKEND_VERSION_UNPROVEN`).
+    health-200 yanıtı ve commit saati tek başına dağıtım kanıtı değildir; bu
+    işlev yalnız KİMLİKLİ SHA döndürür. Karar/journal akışını hiç etkilemez.
+    """
+    v = str(os.environ.get("BACKEND_GIT_SHA", "") or "").strip()
+    if v:
+        return v[:16]
+    try:
+        import subprocess
+
+        out = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if out.returncode == 0:
+            s = (out.stdout or "").strip()
+            if s:
+                return s
+    except Exception:  # noqa: BLE001 — kanıt yoksa sessizce None
+        pass
+    return None
+
+
 def mask_id(value: Any, keep: int = 4) -> str:
     """Hesap/işlem kimliğini maskeler: ilk `keep` karakter + son 4 hex of SHA256.
 
