@@ -105,3 +105,19 @@ research_notes/
 # değişir, commit gürültüsü olur). Üretim: `scripts/fetch_cot_positions.py`,
 # `scripts/report_probability_calibration.py`.
 backend/artifacts/
+backend/.venv/
+backend/.venv-vbt/
+
+# --- 2026-12-24 (B-6): yerel araç önbellekleri + araştırma scratch'ı ---
+# Bu klasörler commit gürültüsü üretiyordu; içerikleri makineye özeldir ve
+# yeniden üretilebilir (araştırma kodu/raporlar `reports/` gibi zaten
+# ignore'dur; uygulama koduna hiçbir etkisi yoktur).
+/.venv-vbt/
+/.cocoindex_code/
+/.serena/
+/.zcode/
+/.superpowers/
+/.remember/
+/scratch/
+# Ajan oturum brief logları (her oturumda yeniden üretilir)
+/ANTIGRAVITY_GEMINI*.md
