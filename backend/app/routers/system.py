@@ -54,10 +54,10 @@ async def health():
     # None döner → `BACKEND_VERSION_UNPROVEN`. Dağıtımda kanıt için Coolify'da
     # BACKEND_GIT_SHA ortam değişkeni set edilmelidir.
     try:
-        from app.decision_journal import backend_git_sha as _backend_git_sha
-        _git_sha = _backend_git_sha()
+        from app.decision_journal import backend_git_sha_with_source as _backend_git_sha_src
+        _git_sha, _git_sha_src = _backend_git_sha_src()
     except Exception:  # noqa: BLE001 — kanıt yoksa health yine 200 döner
-        _git_sha = None
+        _git_sha, _git_sha_src = None, "none"
     return {
         "status": "alive",
         "mode": "paper", "market_data": f"{config.EXCHANGE}_public",
@@ -68,8 +68,10 @@ async def health():
         # (hangi sembollerde pozisyon var) sızdırılmamalı. Yalnız sayı verilir;
         # sembol listesi kimlik doğrulamalı /api/positions'tan alınır.
         "open_position_count": len(getattr(analyzer, "positions", {}) or {}),
-        # Sürüm kanıtı (B-6): kimlikli SHA; None = kanıt yok.
+        # Sürüm kanıtı (B-6): kimlikli SHA + kaynağı (env_auto:SOURCE_COMMIT =
+        # Coolify otomatik enjeksiyonu → dağıtım başına taze; "none" = kanıt yok).
         "git_sha": _git_sha,
+        "git_sha_source": _git_sha_src,
     }
 
 @router.get("/api/system/health")

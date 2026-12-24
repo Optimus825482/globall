@@ -41,7 +41,7 @@ import threading
 import time
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_JOURNAL_PATH = os.path.join("outputs", "decision_journal.jsonl")
 DEFAULT_ROTATION_BYTES = 5 * 1024 * 1024  # 5 MB
@@ -104,18 +104,37 @@ class DecisionRecord:
         )
 
 
-def backend_git_sha() -> Optional[str]:
-    """Çalışan backend sürüm kanıtı (salt-okunur, ASLA hata fırlatmaz).
+def _git_sha_candidates() -> List[Tuple[str, str]]:
+    """Sürüm kanıtı adaylarını (sha, kaynak) öncelik sırasıyla üretir.
 
-    Öncelik: 1) `BACKEND_GIT_SHA` ortam değişkeni (dağıtım kanıtı — Coolify
-    deployment'ta set edilmelidir), 2) yerel çalışma ağacında `git rev-parse
-    HEAD` (yerel koşuda kanıt), 3) None → kanıt yok (`BACKEND_VERSION_UNPROVEN`).
-    health-200 yanıtı ve commit saati tek başına dağıtım kanıtı değildir; bu
-    işlev yalnız KİMLİKLİ SHA döndürür. Karar/journal akışını hiç etkilemez.
+    1. SOURCE_COMMIT / GIT_COMMIT_SHA — Coolify runtime enjeksiyonu (her
+       dağıtımda OTOMATİK güncel; "unknown" değeri kanıt sayılmaz).
+    2. BACKEND_GIT_SHA — manuel env (yedek; otomatik kaynak yoksa devreye girer).
+    3. Pişirilmiş .git_sha dosyası (build anında ARG ile yazılmışsa).
+    4. `git rev-parse HEAD` (yerel çalışma ağacı).
     """
+    cands: List[Tuple[str, str]] = []
+    for key in ("SOURCE_COMMIT", "GIT_COMMIT_SHA"):
+        v = str(os.environ.get(key, "") or "").strip()
+        if v and v.lower() != "unknown":
+            cands.append((v[:16], "env_auto:" + key))
     v = str(os.environ.get("BACKEND_GIT_SHA", "") or "").strip()
-    if v:
-        return v[:16]
+    if v and v.lower() != "unknown":
+        cands.append((v[:16], "env:BACKEND_GIT_SHA"))
+    try:
+        from pathlib import Path
+
+        for p in (Path("/app/.git_sha"), Path(os.getcwd()) / ".git_sha"):
+            try:
+                if p.exists():
+                    baked = p.read_text(encoding="utf-8").strip()
+                    if baked and baked.lower() != "unknown":
+                        cands.append((baked[:16], "baked:" + str(p)))
+                        break
+            except OSError:
+                continue
+    except Exception:  # noqa: BLE001 — dosya okuması kanıtı engellemez
+        pass
     try:
         import subprocess
 
@@ -126,10 +145,33 @@ def backend_git_sha() -> Optional[str]:
         if out.returncode == 0:
             s = (out.stdout or "").strip()
             if s:
-                return s
+                cands.append((s[:16], "git"))
     except Exception:  # noqa: BLE001 — kanıt yoksa sessizce None
         pass
-    return None
+    return cands
+
+
+def backend_git_sha_with_source() -> Tuple[Optional[str], str]:
+    """(sha, kaynak) döner; kaynak: env_auto:SOURCE_COMMIT | env:BACKEND_GIT_SHA
+    | baked:<dosya> | git | none. Hiçbir durumda hata fırlatmaz."""
+    try:
+        for sha, src in _git_sha_candidates():
+            return sha, src
+    except Exception:  # noqa: BLE001 — kanıt hatası akışı etkilemez
+        pass
+    return None, "none"
+
+
+def backend_git_sha() -> Optional[str]:
+    """Çalışan backend sürüm kanıtı (salt-okunur, ASLA hata fırlatmaz).
+
+    Öncelik: 1) `SOURCE_COMMIT` / `GIT_COMMIT_SHA` (Coolify runtime enjeksiyonu
+    — her dağıtımda OTOMATİK güncel, elle bakım gerektirmez), 2) `BACKEND_GIT_SHA`
+    env (manuel yedek), 3) pişirilmiş `.git_sha` dosyası, 4) yerel `git rev-parse
+    HEAD`. health-200 yanıtı ve commit saati tek başına dağıtım kanıtı değildir;
+    bu işlev yalnız KİMLİKLİ SHA döndürür. Karar/journal akışını hiç etkilemez.
+    """
+    return backend_git_sha_with_source()[0]
 
 
 def mask_id(value: Any, keep: int = 4) -> str:

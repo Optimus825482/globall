@@ -24,19 +24,44 @@ from app import decision_journal as dj  # noqa: E402
 
 
 class BackendGitShaTests(unittest.TestCase):
-    def test_env_kaniti_oncelikli(self):
-        with mock.patch.dict("os.environ", {"BACKEND_GIT_SHA": "abcdef1234567890"}):
+    def test_source_commit_otomatik_oncelikli(self):
+        """Coolify runtime enjeksiyonu (SOURCE_COMMIT) her zaman kazanır:
+        her dağıtımda elle güncelleme gerektirmez."""
+        env = {"SOURCE_COMMIT": "auto1234567890", "BACKEND_GIT_SHA": "53aacad7dead"}
+        with mock.patch.dict("os.environ", env, clear=False):
+            sha, src = dj.backend_git_sha_with_source()
+            self.assertEqual(sha, "auto1234567890")
+            self.assertEqual(src, "env_auto:SOURCE_COMMIT")
+            self.assertEqual(dj.backend_git_sha(), "auto1234567890")
+
+    def test_unknown_deger_kanit_sayilmaz(self):
+        """Coolify commit bilinmediğinde SOURCE_COMMIT='unknown' yazar;
+        bu kanıt DEĞİLDİR → sıradaki kaynağa düşer."""
+        env = {"SOURCE_COMMIT": "unknown", "BACKEND_GIT_SHA": "53aacad7dead"}
+        with mock.patch.dict("os.environ", env, clear=False):
+            sha, src = dj.backend_git_sha_with_source()
+            self.assertEqual(sha, "53aacad7dead")
+            self.assertEqual(src, "env:BACKEND_GIT_SHA")
+
+    def test_env_kaniti_oncelikli_eski_yol(self):
+        env = {"SOURCE_COMMIT": "", "BACKEND_GIT_SHA": "abcdef1234567890"}
+        with mock.patch.dict("os.environ", env, clear=False):
             self.assertEqual(dj.backend_git_sha(), "abcdef1234567890")
 
     def test_kanit_yokken_none_ve_hata_firlatmaz(self):
-        env = {"BACKEND_GIT_SHA": ""}
+        env = {"BACKEND_GIT_SHA": "", "SOURCE_COMMIT": "", "GIT_COMMIT_SHA": ""}
         with mock.patch.dict("os.environ", env, clear=False):
             # git çalışmasa bile fonksiyon None dönmeli; exception yok.
             try:
-                value = dj.backend_git_sha()
+                value, src = dj.backend_git_sha_with_source()
             except Exception as exc:  # noqa: BLE001
-                self.fail(f"backend_git_sha hata fırlattı: {exc}")
-            self.assertTrue(value is None or isinstance(value, str))
+                self.fail(f"backend_git_sha_with_source hata fırlattı: {exc}")
+            # Yerel repo'da git rev-parse çalışabilir; o zaman git kanıtı olur.
+            self.assertTrue(
+                (value is None and src == "none")
+                or (isinstance(value, str) and src == "git"),
+                f"beklenmedik: {value!r} / {src!r}",
+            )
 
 
 class JournalDecisionEkstraTests(unittest.TestCase):
