@@ -500,8 +500,9 @@ class TestForexAutoPaper(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(f_norm("[so 50.0]"), "SL_HIT")
         self.assertEqual(f_norm("so hit"), "SL_HIT")
 
-        # Varsayılan max_positions_per_symbol = 2 (kârdaki/risksiz pozisyona güvenli piramitleme)
-        self.assertEqual(forex.ForexAutoPaperSettings().max_positions_per_symbol, 2)
+        # Varsayılan max_positions_per_symbol = 3 (2026-12-24 kullanıcı onayı:
+        # 3. katman — mevcut 2 pozisyonun her biri kârdaysa üçüncü açılabilir)
+        self.assertEqual(forex.ForexAutoPaperSettings().max_positions_per_symbol, 3)
 
         # Yön bazlı seri zarar takibi
         forex._SYMBOL_LOSS_STREAK.clear()

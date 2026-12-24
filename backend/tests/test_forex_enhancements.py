@@ -568,9 +568,9 @@ class TestForexAlgorithmicEnhancements(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(profit_btc, 1.00, places=2)
 
     def test_default_risk_and_position_limits(self):
-        """Tüm sınıflarda %1, sembol başına iki pozisyon ve 0.40R BE."""
+        """Tüm sınıflarda %1, sembol başına 3 pozisyon (2026-12-24 kullanıcı onayı: 3. katman — mevcut 2 pozisyonun her biri kârdaysa) ve 0.40R BE."""
         cfg = forex.ForexAutoPaperSettings()
-        self.assertEqual(cfg.max_positions_per_symbol, 2)
+        self.assertEqual(cfg.max_positions_per_symbol, 3)
         self.assertEqual(cfg.risk_per_trade_pct, 1.0)
         self.assertEqual(cfg.risk_gold_pct, 1.0)
         self.assertEqual(cfg.risk_index_pct, 1.0)

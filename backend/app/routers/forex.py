@@ -985,6 +985,29 @@ def scan_lot_estimate(sym: str, sl_pips: float) -> Optional[float]:
     return _scan_lot_size(sym, sl_pips, balance, pip_val)[0]
 
 
+def pyramid_third_layer_gate(pnls: List[float]) -> Tuple[bool, str]:
+    """2026-12-24 (kullanıcı talebi/onayı): piramitlemede ÜÇÜNCÜ katman kuralı.
+
+    Aynı sembol+yönde zaten 2 pozisyon varken 3. katman ancak
+    MEVCUT İKİ POZİSYONUN HER BİRİ KÂRDAYSA (pnl > 0) açılabilir.
+    Toplam kâr tek başına yeterli değildir: biri kârdaysa diğeri zarardaysa
+    (kârı zararı telafi ettiği durumlar dahil) 3. katman AÇILMAZ.
+
+    Dönüş: (ok, ret_nedeni). P0 kapısı (`pyramid_entry_gate`) bundan bağımsız
+    yine de uygulanır (toplam > 0 / +$2 eşik / tüm katmanlar risksiz).
+    """
+    vals = [float(x or 0.0) for x in (pnls or [])]
+    if len(vals) != 2:
+        return False, (f"pyramid_third_layer_requires_two_profitable: beklenen 2 mevcut "
+                       f"pozisyon, bulunan {len(vals)}")
+    bad = [(i, v) for i, v in enumerate(vals) if v <= 0.0]
+    if bad:
+        det = ", ".join(f"katman{i + 1}=${v:+.2f}" for i, v in bad)
+        return False, (f"pyramid_third_layer_requires_two_profitable: 3. katman için "
+                       f"mevcut her iki pozisyon kârda olmalı (zararda/mikro-kârda: {det})")
+    return True, ""
+
+
 def pyramid_entry_gate(same_pnl: float, sl_protected_all: bool) -> Tuple[bool, str]:
     """P0 piramitleme kapısı (2026-12-24 Görev 3: eşik `<= 0` — saf, test edilebilir).
 
@@ -1049,7 +1072,9 @@ async def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: 
         return {"ok": False, "reason": "bu sembol için bekleyen açılış emri zaten kuyrukta"}
     same_sym = [p for p in opens if canonical_symbol(str(p.get("symbol", ""))) == key]
     if same_sym:
-        max_pyr = min(2, int(_AUTO_SETTINGS.max_positions_per_symbol))
+        # 2026-12-24 (kullanıcı onayı): 3. katman açılabilir — üst sınır 2 → 3;
+        # 3. katmanın özel şartı aşağıda `pyramid_third_layer_gate` ile denetlenir.
+        max_pyr = min(3, int(_AUTO_SETTINGS.max_positions_per_symbol))
         same_dir = [p for p in same_sym if str(p.get("direction", "")).upper() == direction]
         if len(same_dir) != len(same_sym):
             return {"ok": False, "reason": "bu sembolde ters yönde zaten açık pozisyon var"}
@@ -1058,6 +1083,16 @@ async def open_scan_position(sym: str, direction: str, sl_pips: float, tp_pips: 
                               ret_nedeni=f"aynı yönde maksimum {max_pyr} pozisyon zaten açık")
             return {"ok": False, "reason": f"bu sembolde aynı yönde maksimum {max_pyr} pozisyon zaten açık"}
         same_pnl = sum(float(p.get("pnl_usd", p.get("profit", 0.0)) or 0.0) for p in same_dir)
+        # 2026-12-24 (kullanıcı onayı) 3. katman şartı: her iki mevcut pozisyon kârda olmalı.
+        if len(same_dir) >= 2:
+            _pnls = [float(p.get("pnl_usd", p.get("profit", 0.0)) or 0.0) for p in same_dir]
+            t_ok, t_reason = pyramid_third_layer_gate(_pnls)
+            _frs_journal_gate(sym, direction, same_pnl=same_pnl,
+                              ret_nedeni=(t_reason or None),
+                              ekstra={"pyramid_third_layer": True,
+                                      "pyramid_layer_pnls": _pnls})
+            if not t_ok:
+                return {"ok": False, "reason": t_reason}
         # P0 (2026-12-24) deliği düzeltmesi: istisna yalnız TÜM katmanlar risksizken
         # geçerli — eski `any()` tek risksiz pozisyonla zarara ekleme deliği açıyordu.
         def _sl_at_entry(p: Dict[str, Any]) -> bool:
@@ -6459,7 +6494,7 @@ class ForexAutoPaperSettings(BaseModel):
     risk_crypto_pct: float = Field(1.0, ge=0.1, le=5.0, description="BTCUSD, kripto risk bütçesi (% bakiye). Varsayılan %1")
     risk_crypto_index_pct: float = Field(1.0, ge=0.1, le=5.0, description="Geriye dönük uyumluluk alanı")
     max_open_positions: int = Field(20, ge=1, le=99, description="Aynı anda maksimum açık işlem (2026-10-07 kullanıcı kararı: 99 — slot rekabeti kaldırıldı; 60g replay'de XAU/BTC kâr potansiyeli 99 slotta ~3x)")
-    max_positions_per_symbol: int = Field(2, ge=1, le=5, description="Aynı sembolde aynı yönde maksimum açık işlem (Varsayılan 2: Yalnızca kârdaki/risksiz pozisyona güvenli piramitleme)")
+    max_positions_per_symbol: int = Field(3, ge=1, le=5, description="Aynı sembolde aynı yönde maksimum açık işlem (2026-12-24 kullanıcı onayı: 3. katman — mevcut 2 pozisyonun HER BİRİ kârdaysa (pnl > 0) üçüncü katman açılabilir; toplam kâr telafisi yetmez. 1-2 arası eski davranış korunur; kapı yine kârdaki/risksiz pozisyon şartıyla çalışır)")
     min_score: float = Field(75.0, ge=50.0, le=98.0, description="Minimum sinyal radar skoru (7 günlük replay A/B ile 75.0'e ayarlandı)")
     flip_ignore_min_score: bool = Field(False, description="Zıt sinyal flip'inde skor eşiğini yoksay (Varsayılan False: Zıt yönde flip için de minimum skor eşiği aranır). Spread/maliyet kapısı, korelasyon kalkanı, seri-SL soğuması, risk normalizasyonu ve lot bütçesi korunur — bunlar risk kapısıdır, atlanmaz.")
     tp_pips: float = Field(24.0, ge=5.0, le=120.0, description="Kâr al mesafesi (pip - 1:2 R:R)")
@@ -7536,6 +7571,18 @@ try:
             _known = {k: v for k, v in _persisted.items()
                       if k in ForexAutoPaperSettings.model_fields}
             _AUTO_SETTINGS = ForexAutoPaperSettings(**_known)
+            # 2026-12-24 (kullanıcı onayı) PİRAMİT MİGRASYONU: kalıcı ayar
+            # dosyasında eski varsayılan (2) kalmışsa yeni varsayılan 3'e taşınır.
+            # Kullanıcı özel bir değer seçtiyse (1 veya >=3) dokunulmaz.
+            try:
+                if _known.get("max_positions_per_symbol") == 2:
+                    _AUTO_SETTINGS.max_positions_per_symbol = 3
+                    logger.warning(
+                        "[FX AYAR] max_positions_per_symbol: kayıtlı 2 (eski varsayılan) → 3 "
+                        "(yeni varsayılan: 3. katman — mevcut 2 pozisyonun her biri kârdaysa "
+                        "açılır). Özel değer istersen panelden değiştir.")
+            except Exception:  # noqa: BLE001 — göç ticareti kesmez
+                pass
             # 2026-11-09: fail-open ölçümle KAYBETTİRİYOR (hata gölge sonucu -0.17 R
             # vs +0.07 R, hata oranı %16). Yeni varsayılan fail-CLOSED; kayıtlı
             # dosya eski `true` değerini taşıyorsa SESSİZCE ezmiyoruz — kullanıcı
@@ -10548,7 +10595,7 @@ async def _forex_auto_paper_loop():
 
                         # 2026-10-10 denetim P2-5: yorum "Varsayılan: 3" diyordu ama alan
                         # varsayılanı 1 (tek güvenli scalper pozisyonu) — yanıltıcı yorum düzeltildi.
-                        max_pyr = _AUTO_SETTINGS.max_positions_per_symbol  # Varsayılan: 1 (ayarla 1-5)
+                        max_pyr = _AUTO_SETTINGS.max_positions_per_symbol  # Varsayılan: 3 (ayarla 1-5)
                         if same_dir_count >= max_pyr:
                             if now_ts - _LAST_CANDIDATE_LOG_TIME.get(f"{sym}_max_pyr", 0) > 40.0:
                                 _LAST_CANDIDATE_LOG_TIME[f"{sym}_max_pyr"] = now_ts
@@ -10566,6 +10613,34 @@ async def _forex_auto_paper_loop():
                         # Zarardaki pozisyona maliyet düşürme (averaging down) KESİNLİKLE ENGELLENİR!
                         same_auto = [p for p in matching_auto if p.get("direction", "").upper() == new_action]
                         same_mt5 = [p for p in matching_mt5 if p.get("direction", "").upper() == new_action]
+
+                        # 2026-12-24 (kullanıcı onayı) 3. KATMAN ŞARTI: aynı yönde
+                        # zaten 2 pozisyon varken 3. katman yalnız HER İKİSİ KÂRDAYSA açılır
+                        # (toplam kâr telafisi yetmez; bekleyen 2. katman varsa da
+                        # konservatif olarak reddedilir — kârdayken açılmasın).
+                        if same_dir_count == 2 and max_pyr >= 3:
+                            _t3_pnls = [float(p.get("pnl_usd", 0.0) or 0.0) for p in same_auto] + \
+                                       [float(getattr(p, "profit", p.get("pnl_usd", 0.0)) or 0.0) for p in same_mt5]
+                            _t3_ok, _t3_reason = pyramid_third_layer_gate(_t3_pnls)
+                            try:
+                                _frs_journal_gate(sym, new_action, same_pnl=sum(_t3_pnls),
+                                                  ret_nedeni=(_t3_reason or None),
+                                                  ekstra={"pyramid_third_layer": True,
+                                                          "pyramid_layer_pnls": _t3_pnls})
+                            except Exception:  # noqa: BLE001 — kayıt akışı kesilmez
+                                pass
+                            if not _t3_ok:
+                                if now_ts - _LAST_CANDIDATE_LOG_TIME.get(f"{sym}_pyr_t3", 0) > 30.0:
+                                    _LAST_CANDIDATE_LOG_TIME[f"{sym}_pyr_t3"] = now_ts
+                                    _log_auto_decision(
+                                        "GATE",
+                                        f"[{cand['display']}][{_c_strat_lbl}] Piramitleme 3. Katman Kalkanı: {_t3_reason} Mevcut 2 pozisyonun her biri kârdayken 3. katman açılır.",
+                                        symbol=sym,
+                                        strategy=_c_strat,
+                                        strategy_label=_c_strat_lbl,
+                                    )
+                                continue
+
                         existing_pnl_usd = sum(p.get("pnl_usd", 0.0) for p in same_auto) + \
                                            sum(float(getattr(p, "profit", p.get("pnl_usd", 0.0))) for p in same_mt5)
                         sl_protected = any(

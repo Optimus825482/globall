@@ -339,11 +339,14 @@ def test_g4_shadow_modules_not_imported_at_module_level():
 
 
 def test_g4_flags_default_off():
-    """(deploy) Etkinleştirme YOK: iki gölge bayrak da pydantic default False."""
+    """(2026-12-24 güncel) risk_budget_shadow hâlâ default False (kullanıcı ortak
+    portföy risk yönetimi istemiyor); decision_journal_enabled ise kullanıcı
+    onayıyla default True (yalnız kayıt, karar akışını engellemez)."""
     fields = fx.ForexAutoPaperSettings.model_fields
-    for flag in ("decision_journal_enabled", "risk_budget_shadow"):
-        assert flag in fields, f"{flag} alanı yok"
-        assert fields[flag].default is False, f"{flag} default False olmalı"
+    assert "decision_journal_enabled" in fields
+    assert fields["decision_journal_enabled"].default is True
+    assert "risk_budget_shadow" in fields
+    assert fields["risk_budget_shadow"].default is False
 
 
 def test_g4_shadow_files_exist_for_deploy():
@@ -363,7 +366,7 @@ def test_g4_persisted_settings_schema_forward_compat(monkeypatch, tmp_path):
     merged = fx.ForexAutoPaperSettings(**known)
     assert merged.risk_per_trade_pct == 0.5
     assert merged.frs_repeat_guard_minutes == 30  # yeni alan default ile geldi
-    assert merged.decision_journal_enabled is False
+    assert merged.decision_journal_enabled is True  # 2026-12-24 kullanıcı onayı (yalnız kayıt)
     assert merged.risk_budget_shadow is False
 
 

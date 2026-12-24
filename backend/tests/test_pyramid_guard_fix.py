@@ -370,5 +370,29 @@ def test_shadow_repeat_journal_flags_repeat(monkeypatch, tmp_path):
 
 
 def test_settings_new_fields_default_false():
+    """2026-12-24 güncel varsayımlar: decision_journal_enabled=True (kullanıcı
+    onayı — yalnız kayıt); risk_budget_shadow=False (kullanıcı ortak portföy
+    risk yönetimi istemiyor)."""
     s = fx.ForexAutoPaperSettings()
-    assert s.risk_budget_shadow is False and s.decision_journal_enabled is False
+    assert s.decision_journal_enabled is True
+    assert s.risk_budget_shadow is False
+
+
+def test_pyramid_third_layer_gate():
+    """2026-12-24 (kullanıcı onayı): 3. katman yalnız mevcut HER İKİ pozisyon
+    kârdaysa (pnl > 0) açılır; toplam telafi yetmez."""
+    # Her ikisi kârda → OK
+    ok, reason = fx.pyramid_third_layer_gate([3.2, 1.1])
+    assert ok is True and reason == ""
+    # Biri zararda (toplam kâra rağmen) → RET
+    ok, reason = fx.pyramid_third_layer_gate([8.0, -1.5])
+    assert ok is False and "pyramid_third_layer_requires_two_profitable" in reason
+    # Biri sıfır/mikro-negatif → RET
+    ok, reason = fx.pyramid_third_layer_gate([0.0, 5.0])
+    assert ok is False
+    # Tek pozisyon (2 katman yok) → RET (kural 3. katmana özgü)
+    ok, reason = fx.pyramid_third_layer_gate([4.0])
+    assert ok is False and "beklenen 2" in reason
+    # Sıra bağımsız: [-2, +2] ve [+2, -2] aynı sonucu verir
+    assert fx.pyramid_third_layer_gate([-2.0, 2.0])[0] is False
+    assert fx.pyramid_third_layer_gate([2.0, -2.0])[0] is False

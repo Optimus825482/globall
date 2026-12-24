@@ -60,7 +60,9 @@ def test_task2_settings_defaults():
     s = fx.ForexAutoPaperSettings()
     assert s.frs_repeat_guard_minutes == 30
     assert 0 <= s.frs_repeat_guard_minutes <= 240
-    assert s.decision_journal_enabled is False and s.risk_budget_shadow is False
+    # 2026-12-24 kullanıcı onayı: journal varsayılan AÇIK (yalnız kayıt);
+    # risk_budget_shadow kapalı kalır (ortak portföy risk yönetimi yok).
+    assert s.decision_journal_enabled is True and s.risk_budget_shadow is False
 
 
 def test_repeat_guard_first_trigger_allowed_second_blocked(guard_on, journal):
