@@ -373,10 +373,12 @@ def test_g4_exit_profiles_corrupt_json_and_interrupted_tmp(tmp_path, monkeypatch
 # 5. PAKET DENETİMİ & EKSİK DOSYA KORUMA KAYBI
 # ---------------------------------------------------------------------------
 
-def test_g5_shadow_flags_default_false():
-    """Gölge altyapı bayrakları varsayılan olarak False kalmalı."""
+def test_g5_shadow_flags_defaults():
+    """2026-12-24 kullanıcı onayı: decision_journal varsayılan AÇIK (yalnız
+    kayıt; repeat guard journal ile kalıcı). risk_budget_shadow ise hâlâ
+    kapalı varsayılmalı (kullanıcı ortak portföy risk yönetimi istemiyor)."""
     s = fx.ForexAutoPaperSettings()
-    assert s.decision_journal_enabled is False
+    assert s.decision_journal_enabled is True
     assert s.risk_budget_shadow is False
 
 
@@ -485,7 +487,7 @@ def test_g5_clean_temp_copy_package_import_and_fake_mt5_integration():
             "sys.modules['MetaTrader5'] = fake_mt5; "
             "from app import decision_journal, risk_budget, opportunity_trades; "
             "from app.routers import forex as fx; "
-            "assert fx.ForexAutoPaperSettings().decision_journal_enabled is False; "
+            "assert fx.ForexAutoPaperSettings().decision_journal_enabled is True; "
             "assert fx.ForexAutoPaperSettings().risk_budget_shadow is False; "
             "import mt5_bridge as br; "
             f"os.environ['MT5_EXIT_PROFILES_PATH'] = r'{exit_file}'; "

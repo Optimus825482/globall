@@ -920,7 +920,7 @@ export default function AutoSettingsPanel({
           </div>
 
           {/* Koruma Kalkanları */}
-          <div className="p-3 rounded-xl bg-bunker-950/70 border border-bunker-800 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <div className="p-3 rounded-xl bg-bunker-950/70 border border-bunker-800 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
             <label className="inline-flex items-start gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -955,6 +955,20 @@ export default function AutoSettingsPanel({
               <span>
                 <span className="text-white font-semibold block">Seans Filtresi</span>
                 <span className="text-2xs text-bunker-muted">Asya seansı chop saatlerinde kısıtlar</span>
+              </span>
+            </label>
+            <label className="inline-flex items-start gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(form.decision_journal_enabled)}
+                onChange={(e) => setField("decision_journal_enabled", e.target.checked)}
+                className={`rounded bg-bunker-950 border-bunker-700 ${acc.check} w-4 h-4 mt-0.5`}
+              />
+              <span>
+                <span className="text-white font-semibold block">Karar Günlüğü (Journal)</span>
+                <span className="text-2xs text-bunker-muted">
+                  Giriş/ret kararlarını JSONL'e kaydeder (H1/H2 karar-anı kanıtı). Yalnız kayıt — hiçbir kararı engellemez. Açıkken FRS tekrar kalkanı restart sonrası da kalıcıdır.
+                </span>
               </span>
             </label>
           </div>
